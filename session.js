@@ -2,6 +2,7 @@
 
 const { createLogger } = require("./logger");
 const mineflayer = require("mineflayer");
+const { installMovementCompatibility } = require("./movement-compat");
 const { Movements, pathfinder, goals } = require("mineflayer-pathfinder");
 const { GoalBlock } = goals;
 const express = require("express");
@@ -1182,11 +1183,13 @@ function createBot() {
       host: config.server.ip,
       port: config.server.port,
       version: botVersion,
+      physicsEnabled: config.server["physics-enabled"] !== false,
       hideErrors: false,
       checkTimeoutInterval: 600000,
     });
 
     const current = bot;
+    installMovementCompatibility(bot, addLog);
     bot.on("error", () => {}); // Keep late errors from disposed clients harmless.
     bot.loadPlugin(pathfinder);
 
@@ -1209,7 +1212,8 @@ function createBot() {
       botState.connected = true;
       botState.startTime = Date.now();
       botState.lastActivity = Date.now();
-      botState.reconnectAttempts = 0;
+      // Reset backoff only after a stable connection, not a brief login/kick loop.
+      addTimeout(() => { if (bot === current && botState.connected) botState.reconnectAttempts = 0; }, 30000);
       isReconnecting = false;
 
       addLog(
@@ -1235,6 +1239,7 @@ function createBot() {
       defaultMove.fallDamageCost = 1000;
 
       initializeModules(bot, mcData, defaultMove);
+      if (config.server["physics-enabled"] === false) addLog("[Physics] Stationary mode enabled");
 
       // Attempt creative mode (only works if bot has OP and enabled in settings)
       addTimeout(() => {
@@ -1272,6 +1277,9 @@ function createBot() {
       if (botState.errors.length > 100) botState.errors.shift();
 
       const reasonStr = String(kickReason).toLowerCase();
+      if (reasonStr.includes("invalid move player packet") || reasonStr.includes("invalid_player_movement")) {
+        addLog("[Physics] Server rejected movement. Reconnect will use backoff.");
+      }
       if (
         reasonStr.includes("throttl") ||
         reasonStr.includes("wait before reconnect") ||

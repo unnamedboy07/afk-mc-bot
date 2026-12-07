@@ -62,3 +62,7 @@ Run on a local computer, VPS, container or any Node.js hosting service with outb
 ## License
 
 Maintained and extended by **UNNAMED** ([@unnamedboy07](https://github.com/unnamedboy07)). Released under the MIT License; original copyright and permission notices are retained in [LICENSE](LICENSE).
+
+### Stationary mode
+
+For servers where a bot should remain at its spawn location, set `"physics-enabled": false` inside the server object and disable `position.enabled`, `movement.enabled`, `utils.anti-afk.enabled`, and movement-dependent modules for that server. The bundled Mineflayer release also uses a protocol-aware movement packet compatibility shim for Java 1.21.2 and later. This does not add support for otherwise unsupported protocol versions.

@@ -88,7 +88,24 @@
       "name": "Konoha SMP",
       "server": {
         "ip": "smp.konohasmp.qd.je",
-        "port": 25565
+        "port": 25565,
+        "physics-enabled": false
+      },
+      "position": {
+        "enabled": false
+      },
+      "movement": {
+        "enabled": false
+      },
+      "utils": {
+        "anti-afk": {
+          "enabled": false
+        }
+      },
+      "modules": {
+        "avoidMobs": false,
+        "combat": false,
+        "beds": false
       }
     },
     {
@@ -96,7 +113,24 @@
       "name": "Konoha MC",
       "server": {
         "ip": "mc.konohasmp.qd.je",
-        "port": 25565
+        "port": 25565,
+        "physics-enabled": false
+      },
+      "position": {
+        "enabled": false
+      },
+      "movement": {
+        "enabled": false
+      },
+      "utils": {
+        "anti-afk": {
+          "enabled": false
+        }
+      },
+      "modules": {
+        "avoidMobs": false,
+        "combat": false,
+        "beds": false
       }
     }
   ]

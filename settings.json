@@ -6,7 +6,7 @@
     "type": "offline"
   },
   "server": {
-    "ip": "127.0.0.1",
+    "ip": "smp.konohasmp.qd.je",
     "port": 25565,
     "version": "",
     "try-creative": false
@@ -85,18 +85,18 @@
   "servers": [
     {
       "id": "server1",
-      "name": "Server 1",
+      "name": "Konoha SMP",
       "server": {
-        "ip": "127.0.0.1",
+        "ip": "smp.konohasmp.qd.je",
         "port": 25565
       }
     },
     {
       "id": "server2",
-      "name": "Server 2",
+      "name": "Konoha MC",
       "server": {
-        "ip": "127.0.0.1",
-        "port": 25566
+        "ip": "mc.konohasmp.qd.je",
+        "port": 25565
       }
     }
   ]

@@ -9,10 +9,11 @@
     "ip": "smp.konohasmp.qd.je",
     "port": 25565,
     "version": "",
-    "try-creative": false
+    "try-creative": false,
+    "physics-enabled": false
   },
   "position": {
-    "enabled": true,
+    "enabled": false,
     "x": 0,
     "y": 100,
     "z": 0
@@ -23,8 +24,8 @@
       "password": ""
     },
     "anti-afk": {
-      "enabled": true,
-      "sneak": true
+      "enabled": false,
+      "sneak": false
     },
     "chat-messages": {
       "enabled": false,
@@ -42,7 +43,7 @@
   "movement": {
     "enabled": true,
     "circle-walk": {
-      "enabled": true,
+      "enabled": false,
       "radius": 4,
       "speed": 3000
     },
@@ -51,20 +52,20 @@
       "interval": 5000
     },
     "random-jump": {
-      "enabled": true,
+      "enabled": false,
       "interval": 10000
     }
   },
   "modules": {
-    "avoidMobs": true,
-    "combat": true,
+    "avoidMobs": false,
+    "combat": false,
     "beds": false,
-    "chat": true,
+    "chat": false,
     "console-commands": true
   },
   "combat": {
-    "attack-mobs": true,
-    "auto-eat": true
+    "attack-mobs": false,
+    "auto-eat": false
   },
   "beds": {
     "pick-up-day": false,
@@ -80,7 +81,7 @@
     }
   },
   "chat": {
-    "respond": true
+    "respond": false
   },
   "servers": [
     {
@@ -95,17 +96,37 @@
         "enabled": false
       },
       "movement": {
-        "enabled": false
+        "enabled": true,
+        "circle-walk": {
+          "enabled": false
+        },
+        "random-jump": {
+          "enabled": false
+        },
+        "look-around": {
+          "enabled": true,
+          "interval": 5000
+        }
       },
       "utils": {
         "anti-afk": {
+          "enabled": false
+        },
+        "chat-messages": {
+          "enabled": false
+        },
+        "auto-auth": {
           "enabled": false
         }
       },
       "modules": {
         "avoidMobs": false,
         "combat": false,
-        "beds": false
+        "beds": false,
+        "chat": false
+      },
+      "chat": {
+        "respond": false
       }
     },
     {
@@ -120,17 +141,37 @@
         "enabled": false
       },
       "movement": {
-        "enabled": false
+        "enabled": true,
+        "circle-walk": {
+          "enabled": false
+        },
+        "random-jump": {
+          "enabled": false
+        },
+        "look-around": {
+          "enabled": true,
+          "interval": 5000
+        }
       },
       "utils": {
         "anti-afk": {
+          "enabled": false
+        },
+        "chat-messages": {
+          "enabled": false
+        },
+        "auto-auth": {
           "enabled": false
         }
       },
       "modules": {
         "avoidMobs": false,
         "combat": false,
-        "beds": false
+        "beds": false,
+        "chat": false
+      },
+      "chat": {
+        "respond": false
       }
     }
   ]

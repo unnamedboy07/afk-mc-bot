@@ -27,7 +27,7 @@ for (const session of sessions) {
 // Preserve original endpoints for the first configured server.
 app.use("/", sessions[0].router);
 
-const port = Number(process.env.PORT || 5000);
+const port = Number(process.env.PORT || process.env.SERVER_PORT || 5000);
 const httpServer = app.listen(port, "0.0.0.0", () => console.log("[Panel] Listening on port " + port));
 httpServer.on("error", err => { console.error("[Panel]", err.message); process.exit(1); });
 for (const session of sessions) session.start();

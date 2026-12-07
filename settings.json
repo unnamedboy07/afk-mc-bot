@@ -1,13 +1,13 @@
 {
-  "name": "AFK Bot",
+  "name": "UNNAMED AFK MC Bot",
   "bot-account": {
-    "username": "Slobot00",
+    "username": "UNNAMEDBot",
     "password": "",
     "type": "offline"
   },
   "server": {
-    "ip": "slobtest1.aternos.me",
-    "port": 27586,
+    "ip": "127.0.0.1",
+    "port": 25565,
     "version": "",
     "try-creative": false
   },
@@ -19,21 +19,19 @@
   },
   "utils": {
     "auto-auth": {
-      "enabled": true,
-      "password": "chalol78"
+      "enabled": false,
+      "password": ""
     },
     "anti-afk": {
       "enabled": true,
       "sneak": true
     },
     "chat-messages": {
-      "enabled": true,
+      "enabled": false,
       "repeat": true,
       "repeat-delay": 120,
       "messages": [
-        "I'm a regular player",
-        "Subscribe to Slobos!",
-        "I like to play Minecraft!"
+        "Hello!"
       ]
     },
     "chat-log": true,
@@ -83,5 +81,23 @@
   },
   "chat": {
     "respond": true
-  }
+  },
+  "servers": [
+    {
+      "id": "server1",
+      "name": "Server 1",
+      "server": {
+        "ip": "127.0.0.1",
+        "port": 25565
+      }
+    },
+    {
+      "id": "server2",
+      "name": "Server 2",
+      "server": {
+        "ip": "127.0.0.1",
+        "port": 25566
+      }
+    }
+  ]
 }

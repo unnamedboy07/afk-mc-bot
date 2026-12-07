@@ -1,0 +1,8 @@
+node_modules/
+.env
+.env.*
+!.env.example
+.minecraft/
+profiles/
+*.log
+settings.local.json

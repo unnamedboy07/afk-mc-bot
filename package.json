@@ -1,11 +1,11 @@
 {
   "name": "minecraft-afk-bot",
   "version": "2.2",
-  "description": "Robust AFK bot for Minecraft servers with infinite uptime.",
+  "description": "UNNAMED multi-server Minecraft Java Edition AFK bot",
   "main": "index.js",
   "scripts": {
     "start": "node index.js",
-    "test": "node --check index.js"
+    "test": "node --check index.js && node --check session.js && node --test test/*.test.js"
   },
   "author": "Lamgerr",
   "license": "MIT",
@@ -14,5 +14,8 @@
     "minecraft-data": "^3.103.0",
     "mineflayer": "^4.34.0",
     "mineflayer-pathfinder": "^2.1.1"
+  },
+  "engines": {
+    "node": ">=22"
   }
 }

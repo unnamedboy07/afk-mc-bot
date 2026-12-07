@@ -1,4 +1,8 @@
 "use strict";
+console.log("[Startup] Node " + process.version);
+process.on("uncaughtExceptionMonitor", (err, origin) => {
+  console.error("[Fatal " + origin + "]", err.stack || err);
+});
 const express = require("express");
 const readline = require("readline");
 const { getServerConfigs } = require("./server-config");
@@ -27,10 +31,29 @@ for (const session of sessions) {
 // Preserve original endpoints for the first configured server.
 app.use("/", sessions[0].router);
 
-const port = Number(process.env.PORT || process.env.SERVER_PORT || 5000);
-const httpServer = app.listen(port, "0.0.0.0", () => console.log("[Panel] Listening on port " + port));
-httpServer.on("error", err => { console.error("[Panel]", err.message); process.exit(1); });
-for (const session of sessions) session.start();
+const rawPort = process.env.PORT || process.env.SERVER_PORT || "5000";
+const port = Number(rawPort);
+if (!Number.isInteger(port) || port < 1 || port > 65535) {
+  throw new Error("Invalid HTTP port: " + rawPort);
+}
+console.log("[Startup] Configured " + sessions.length + " Minecraft sessions; HTTP port " + port);
+const httpServer = app.listen(port, "0.0.0.0", () => {
+  console.log("[Panel] Listening on port " + port);
+  for (const session of sessions) {
+    try {
+      console.log("[Startup] Starting " + session.status().id);
+      session.start();
+    } catch (err) {
+      console.error("[Startup] Session " + session.status().id + " failed:", err.stack || err);
+      try { session.stop(); } catch (_) {}
+    }
+  }
+});
+httpServer.on("error", err => {
+  console.error("[Panel] Failed to listen on port " + port + ":", err.stack || err);
+  process.exitCode = 1;
+  shutdown(1);
+});
 
 const rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: false });
 rl.on("line", line => {
@@ -45,13 +68,13 @@ rl.on("line", line => {
   else console.log("Use @<server-id> <command> or servers.");
 });
 let shuttingDown = false;
-function shutdown() {
+function shutdown(code = 0) {
   if (shuttingDown) return;
   shuttingDown = true;
   for (const session of sessions) session.stop();
   rl.close();
-  httpServer.close(() => process.exit(0));
-  setTimeout(() => process.exit(0), 5000).unref();
+  httpServer.close(() => process.exit(code));
+  setTimeout(() => process.exit(code), 5000).unref();
 }
-process.once("SIGINT", shutdown);
-process.once("SIGTERM", shutdown);
+process.once("SIGINT", () => shutdown());
+process.once("SIGTERM", () => shutdown());

@@ -4,7 +4,7 @@
   "description": "UNNAMED multi-server Minecraft Java Edition AFK bot",
   "main": "index.js",
   "scripts": {
-    "start": "node index.js",
+    "start": "node --trace-uncaught --unhandled-rejections=strict index.js",
     "test": "node --check index.js && node --check session.js && node --test test/*.test.js"
   },
   "author": "Lamgerr",

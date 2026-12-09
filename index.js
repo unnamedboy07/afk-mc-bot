@@ -42,11 +42,35 @@ function fileDownloadUrl(id,resourceKey) {
   if(resourceKey)url.searchParams.set("resourcekey",resourceKey);
   return url.toString();
 }
+// Older archives encode upload-session initiation in the filename, not backup start.
+function archiveTiming(file) {
+  function iso(value){
+    if(typeof value!=="string"||!value)return null;
+    const ms=Date.parse(value);
+    return Number.isFinite(ms)?new Date(ms).toISOString():null;
+  }
+  const props=file.appProperties||{};
+  const driveCreatedAt=iso(file.createdTime);
+  const completedAt=iso(props.backupCompletedAt);
+  const end=completedAt||driveCreatedAt;
+  const validBeforeEnd=value=>{
+    const time=iso(value);
+    return time&&end&&Date.parse(time)<=Date.parse(end)?time:null;
+  };
+  const startedAt=validBeforeEnd(props.backupStartedAt);
+  const stamp=/-([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2})-([0-9]{2})-([0-9]{2})-([0-9]{3})Z\.tar\.gz$/.exec(file.name||"");
+  const filenameTime=stamp?stamp[1]+":"+stamp[2]+":"+stamp[3]+"."+stamp[4]+"Z":null;
+  const uploadStartedAt=validBeforeEnd(props.backupUploadStartedAt)||validBeforeEnd(filenameTime);
+  const seconds=(start,finish)=>start&&finish?Math.floor((Date.parse(finish)-Date.parse(start))/1000):null;
+  return {startedAt,completedAt,driveCreatedAt,uploadStartedAt,
+    durationSeconds:startedAt&&completedAt?seconds(startedAt,completedAt):null,
+    uploadElapsedSeconds:uploadStartedAt?seconds(uploadStartedAt,end):null};
+}
 function publicArchives(files) {
   const verified=files.filter(f=>/^[A-Za-z0-9_-]+$/.test(f.id||"")&&typeof f.name==="string"&&f.name.endsWith(".tar.gz")&&Number.isSafeInteger(Number(f.size))&&Number(f.size)>0&&Number.isFinite(Date.parse(f.createdTime))&&/^[a-f0-9]{32}$/i.test(f.md5Checksum||""));
   const visible=verified.filter(f=>Array.isArray(f.permissions)&&f.permissions.some(p=>p.type==="anyone"&&["reader","commenter","writer"].includes(p.role))&&f.copyRequiresWriterPermission!==true&&f.downloadRestrictions?.effectiveDownloadRestrictionWithContext?.restrictedForReaders!==true&&f.capabilities?.canDownload!==false);
   visible.sort((a,b)=>Date.parse(b.createdTime)-Date.parse(a.createdTime)||b.id.localeCompare(a.id));
-  return {files:visible.map(f=>({name:f.name,size:Number(f.size),createdTime:f.createdTime,url:fileDownloadUrl(f.id,f.resourceKey)})),privateCount:verified.length-visible.length};
+  return {files:visible.map(f=>({name:f.name,size:Number(f.size),createdTime:f.createdTime,...archiveTiming(f),url:fileDownloadUrl(f.id,f.resourceKey)})),privateCount:verified.length-visible.length};
 }
 function createDownloadCatalog(env,makeDrive=require("./backup").drive,now=Date.now) {
   const link=parseDownloadLink(env.BACKUP_DOWNLOAD_URL);
@@ -62,7 +86,7 @@ function createDownloadCatalog(env,makeDrive=require("./backup").drive,now=Date.
     if(cached&&now()<expires)return cached;
     if(inflight)return inflight;
     inflight=(async()=>{
-      const files=await drive.files(link.id,"id,name,createdTime,size,md5Checksum,resourceKey,permissions(type,role),copyRequiresWriterPermission,downloadRestrictions(effectiveDownloadRestrictionWithContext(restrictedForReaders)),capabilities(canDownload)");
+      const files=await drive.files(link.id,"id,name,createdTime,size,md5Checksum,appProperties,resourceKey,permissions(type,role),copyRequiresWriterPermission,downloadRestrictions(effectiveDownloadRestrictionWithContext(restrictedForReaders)),capabilities(canDownload)");
       cached={configured,mode:"folder",...publicArchives(files)};
       expires=now()+30000;
       return cached;
@@ -93,7 +117,7 @@ app.get("/api/servers", (req, res) => res.json(sessions.map(s => s.status())));
 const escape = value => String(value).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 function overview(req, res) {
   res.send(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>UNNAMED AFK MC Bot</title><style>
-  *{box-sizing:border-box}body{font:15px system-ui,sans-serif;background:#0d1117;color:#e6edf3;margin:0;padding:32px 20px}main{max-width:850px;margin:auto}h1{margin-bottom:5px}p{color:#8b949e}#servers{display:grid;grid-template-columns:repeat(auto-fit,minmax(245px,1fr));gap:14px;margin:26px 0}.card{border:1px solid #30363d;border-radius:12px;background:#161b22;padding:20px}.card h2{font-size:19px;margin:0 0 8px}.status{font-weight:700}.online{color:#3fb950}.offline{color:#f85149}.controls{display:flex;gap:10px;flex-wrap:wrap}a,button{font:inherit;color:#c9d1d9;border:1px solid #30363d;border-radius:8px;background:#21262d;padding:9px 12px;text-decoration:none;cursor:pointer}button:hover,a:hover{background:#30363d}button:disabled{opacity:.45;cursor:default}small{color:#8b949e}.backup-head{display:flex;justify-content:space-between;align-items:center;gap:12px}.backup-meter{width:100%;height:12px;accent-color:#58a6ff}.backup-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:16px 12px;margin:18px 0}.backup-grid small{display:block;margin-bottom:4px}.backup-grid strong{font-size:16px;font-variant-numeric:tabular-nums}.backup-label{display:flex;justify-content:space-between;gap:12px;margin-top:12px}#backup-progress[hidden]{display:none}.download-action{display:inline-flex;align-items:center;gap:8px;background:#238636;color:white;border-color:#2ea043;font-weight:600}.download-action:hover{background:#2ea043}.download-note{margin:8px 0 0;font-size:13px}.download-list{margin-top:16px;border-top:1px solid #30363d;padding-top:14px}.download-list h3{margin:0 0 8px;font-size:16px}.download-row{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:12px 0;border-bottom:1px solid #30363d}.download-row:last-child{border-bottom:0}.download-row strong{overflow-wrap:anywhere}.download-meta{display:block;margin-top:5px}.download-latest{display:inline-block;margin-left:8px;color:#3fb950;font-size:12px;font-weight:600}.download-actions{flex-shrink:0}@media(max-width:550px){.download-row{align-items:flex-start;flex-direction:column}.download-actions{width:100%}}</style></head><body><main><header><h1>UNNAMED AFK MC Bot</h1><p>Multi-server control panel &middot; <span id="count">Connecting...</span></p></header><div id="servers">${sessions.map(s=>{const d=s.status();return '<section class="card" id="card-'+d.id+'"><h2>'+escape(d.name)+'</h2><p>'+escape(d.host)+':'+d.port+' &middot; '+escape(d.username)+'</p><p class="status offline">Connecting...</p><p class="details"></p><div class="controls"><button data-action="start">Start</button><button data-action="stop">Stop</button><a href="/servers/'+d.id+'/">Dashboard</a><a href="/servers/'+d.id+'/logs">Logs</a></div></section>'}).join("")}</div><section class="card"><div class="backup-head"><h2>World backups</h2><small>${backup.status().enabled?"Automatic · every 3 hours":"Automatic backups disabled"}</small></div><p id="backup-status" role="status">Loading backup status...</p><div id="backup-progress" hidden>
+  *{box-sizing:border-box}body{font:15px system-ui,sans-serif;background:#0d1117;color:#e6edf3;margin:0;padding:32px 20px}main{max-width:850px;margin:auto}h1{margin-bottom:5px}p{color:#8b949e}#servers{display:grid;grid-template-columns:repeat(auto-fit,minmax(245px,1fr));gap:14px;margin:26px 0}.card{border:1px solid #30363d;border-radius:12px;background:#161b22;padding:20px}.card h2{font-size:19px;margin:0 0 8px}.status{font-weight:700}.online{color:#3fb950}.offline{color:#f85149}.controls{display:flex;gap:10px;flex-wrap:wrap}a,button{font:inherit;color:#c9d1d9;border:1px solid #30363d;border-radius:8px;background:#21262d;padding:9px 12px;text-decoration:none;cursor:pointer}button:hover,a:hover{background:#30363d}button:disabled{opacity:.45;cursor:default}small{color:#8b949e}.backup-head{display:flex;justify-content:space-between;align-items:center;gap:12px}.backup-meter{width:100%;height:12px;accent-color:#58a6ff}.backup-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:16px 12px;margin:18px 0}.backup-grid small{display:block;margin-bottom:4px}.backup-grid strong{font-size:16px;font-variant-numeric:tabular-nums}.backup-label{display:flex;justify-content:space-between;gap:12px;margin-top:12px}#backup-progress[hidden]{display:none}.download-action{display:inline-flex;align-items:center;gap:8px;background:#238636;color:white;border-color:#2ea043;font-weight:600}.download-action:hover{background:#2ea043}.download-note{margin:8px 0 0;font-size:13px}.download-list{margin-top:16px;border-top:1px solid #30363d;padding-top:14px}.download-list h3{margin:0 0 8px;font-size:16px}.download-row{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:12px 0;border-bottom:1px solid #30363d}.download-row:last-child{border-bottom:0}.download-row strong{overflow-wrap:anywhere}.download-meta{display:block;margin-top:5px;line-height:1.55}.download-timing{display:block;margin-top:4px;color:#c9d1d9;font-size:13px;font-variant-numeric:tabular-nums}.download-timing b{font-weight:600}.download-latest{display:inline-block;margin-left:8px;color:#3fb950;font-size:12px;font-weight:600}.download-actions{flex-shrink:0}@media(max-width:550px){.download-row{align-items:flex-start;flex-direction:column}.download-actions{width:100%}}</style></head><body><main><header><h1>UNNAMED AFK MC Bot</h1><p>Multi-server control panel &middot; <span id="count">Connecting...</span></p></header><div id="servers">${sessions.map(s=>{const d=s.status();return '<section class="card" id="card-'+d.id+'"><h2>'+escape(d.name)+'</h2><p>'+escape(d.host)+':'+d.port+' &middot; '+escape(d.username)+'</p><p class="status offline">Connecting...</p><p class="details"></p><div class="controls"><button data-action="start">Start</button><button data-action="stop">Stop</button><a href="/servers/'+d.id+'/">Dashboard</a><a href="/servers/'+d.id+'/logs">Logs</a></div></section>'}).join("")}</div><section class="card"><div class="backup-head"><h2>World backups</h2><small>${backup.status().enabled?"Automatic · every 3 hours":"Automatic backups disabled"}</small></div><p id="backup-status" role="status">Loading backup status...</p><div id="backup-progress" hidden>
   <div class="backup-label"><small>World processed</small><strong id="backup-source-percent"></strong></div><progress class="backup-meter" id="backup-source-meter" max="100" aria-label="World processing progress"></progress>
   <div class="backup-label"><small>Google Drive upload</small><strong id="backup-upload-percent"></strong></div><progress class="backup-meter" id="backup-upload-meter" max="100" aria-label="Google Drive upload progress"></progress>
   <div class="backup-grid"><div><small>World read</small><strong id="backup-read">—</strong></div><div><small>World remaining</small><strong id="backup-remaining">—</strong></div><div><small>Read speed (avg.)</small><strong id="backup-read-speed">—</strong></div><div><small>Uploaded to Drive</small><strong id="backup-uploaded">—</strong></div><div><small>Upload speed (avg.)</small><strong id="backup-upload-speed">—</strong></div><div><small>Upload remaining</small><strong id="backup-upload-left">—</strong></div><div><small>World ETA (est.)</small><strong id="backup-eta">—</strong></div><div><small>Upload ETA (est.)</small><strong id="backup-upload-eta">—</strong></div><div><small>Elapsed</small><strong id="backup-elapsed">—</strong></div><div><small>Files read</small><strong id="backup-files">—</strong></div></div>
@@ -146,8 +170,21 @@ function overview(req, res) {
         const name=document.createElement('strong');name.textContent=file.name;info.append(name);
         if(index===0&&data.mode==='folder'){const latest=document.createElement('span');latest.className='download-latest';latest.textContent='Latest';info.append(latest);}
         const meta=document.createElement('small');meta.className='download-meta';
-        meta.textContent=[file.createdTime?new Date(file.createdTime).toLocaleString():null,file.size==null?null:fmtBytes(file.size)].filter(Boolean).join(' · ');
+        const when=value=>value?new Date(value).toLocaleString():'Not recorded';
+        meta.textContent=file.size==null?'':fmtBytes(file.size);
         info.append(meta);
+        function timingLine(label,value){const line=document.createElement('small');line.className='download-timing';const key=document.createElement('b');key.textContent=label+': ';line.append(key,document.createTextNode(value));info.append(line);}
+        if(data.mode==='folder'){
+          timingLine('Started',when(file.startedAt));
+          if(file.completedAt)timingLine('Completed',when(file.completedAt));
+          else timingLine('Drive recorded',when(file.driveCreatedAt||file.createdTime));
+          if(file.durationSeconds!=null)timingLine('Total duration',fmtTime(file.durationSeconds));
+          else {
+            if(file.uploadStartedAt)timingLine('Upload session started',when(file.uploadStartedAt));
+            if(file.uploadElapsedSeconds!=null)timingLine('Upload session elapsed (approx.)',fmtTime(file.uploadElapsedSeconds));
+            timingLine('Total duration','Not recorded for this backup');
+          }
+        }
         const action=document.createElement('a');action.className='download-action download-actions';action.textContent='↓ Download world';action.href=file.url;action.target='_blank';action.rel='noopener noreferrer';
         row.append(info,action);rows.push(row);
       }

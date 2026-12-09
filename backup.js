@@ -10,6 +10,7 @@ const CHUNK = 8 * 1024 * 1024;
 const API = "https://www.googleapis.com/drive/v3/files";
 const UPLOAD = "https://www.googleapis.com/upload/drive/v3/files";
 const MIME = "application/gzip";
+const ZIP_MIME = "application/zip";
 
 function positiveInt(value, fallback, min, max) {
   const n = Number(value || fallback);
@@ -18,18 +19,20 @@ function positiveInt(value, fallback, min, max) {
 }
 function getConfig(env) {
   if (env.BACKUP_ENABLED !== "true") return null;
-  for (const key of ["SFTP_HOST","SFTP_USERNAME","SFTP_PASSWORD","SFTP_HOST_FINGERPRINT","BACKUP_WORLD_PATHS","GOOGLE_CLIENT_ID","GOOGLE_CLIENT_SECRET","GOOGLE_REFRESH_TOKEN"]) {
+  const mode=env.BACKUP_SOURCE_MODE||"world";
+  if(!["world","zip"].includes(mode))throw Error("BACKUP_SOURCE_MODE must be world or zip");
+  for (const key of ["SFTP_HOST","SFTP_USERNAME","SFTP_PASSWORD","SFTP_HOST_FINGERPRINT",mode==="zip"?"BACKUP_ARCHIVE_DIR":"BACKUP_WORLD_PATHS","GOOGLE_CLIENT_ID","GOOGLE_CLIENT_SECRET","GOOGLE_REFRESH_TOKEN"]) {
     if (!env[key]) throw Error("Missing environment variable: " + key);
   }
   const job = env.BACKUP_JOB_ID || "konoha-world";
   if (!/^[a-zA-Z0-9_-]{1,50}$/.test(job)) throw Error("Invalid BACKUP_JOB_ID");
-  const roots = env.BACKUP_WORLD_PATHS.split(",").map(x => x.trim()).filter(Boolean);
+  const roots = mode==="zip"?[env.BACKUP_ARCHIVE_DIR.trim()]:env.BACKUP_WORLD_PATHS.split(",").map(x => x.trim()).filter(Boolean);
   if (!roots.length || roots.some(p => !p.startsWith("/") || p === "/" || p.split("/").includes(".."))) throw Error("Provide explicit absolute SFTP world paths, not the server root");
   const labels = roots.map(p => path.posix.basename(p));
   if (new Set(labels).size !== labels.length || labels.some(x => !x || x === "." || x === "..")) throw Error("World paths must have distinct folder/file names");
   const fingerprint = env.SFTP_HOST_FINGERPRINT.replace(/^SHA256:/, "").replace(/=+$/, "");
   if (!/^[A-Za-z0-9+/]{43}$/.test(fingerprint)) throw Error("SFTP_HOST_FINGERPRINT must be an SSH SHA256 base64 fingerprint");
-  return { job, roots, keep: positiveInt(env.BACKUP_KEEP, 6, 2, 100), host:env.SFTP_HOST,
+  return { job, roots, mode, keep: positiveInt(env.BACKUP_KEEP, 6, 2, 100), host:env.SFTP_HOST,
     port: positiveInt(env.SFTP_PORT, 22, 1, 65535), username:env.SFTP_USERNAME,
     password:env.SFTP_PASSWORD, fingerprint, clientId:env.GOOGLE_CLIENT_ID,
     clientSecret:env.GOOGLE_CLIENT_SECRET, refreshToken:env.GOOGLE_REFRESH_TOKEN };
@@ -119,14 +122,18 @@ function drive(cfg) {
   }
   async function files(id, fields) {
     if(!/^[\w-]+$/.test(id)) throw Error("Invalid Drive folder ID");
-    return list("'"+id+"' in parents and trashed = false and mimeType = '"+MIME+"' and "+tag+" and appProperties has { key='backupFormat' and value='tar-gzip-v1' } and appProperties has { key='backupVerified' and value='yes' }",fields);
+    return list("'"+id+"' in parents and trashed = false and ((mimeType = '"+MIME+"' and appProperties has { key='backupFormat' and value='tar-gzip-v1' }) or (mimeType = '"+ZIP_MIME+"' and appProperties has { key='backupFormat' and value='zip-v1' })) and "+tag+" and appProperties has { key='backupVerified' and value='yes' }",fields);
   }
-  async function upload(stream,folderId,progress,backupStartedAt=new Date().toISOString()) {
+  async function upload(stream,folderId,progress,backupStartedAt=new Date().toISOString(),source=null) {
+    const mime=source?ZIP_MIME:MIME;
+    const format=source?"zip-v1":"tar-gzip-v1";
+    const sourceProps=source?{sourceArchiveKey:source.key,sourceArchiveName:source.name,sourceArchiveModifiedAt:source.modifiedAt}:{};
+    const expectedSize=source?source.size:null;
     const uploadStartedAt=new Date().toISOString();
     const stamp=uploadStartedAt.replace(/[:.]/g,"-");
     const init=await request(UPLOAD+"?uploadType=resumable&fields=id,size,md5Checksum,createdTime,name",{
-      method:"POST",headers:{"Content-Type":"application/json","X-Upload-Content-Type":MIME},
-      body:JSON.stringify({name:cfg.job+"-"+stamp+".tar.gz",mimeType:MIME,parents:[folderId],appProperties:{unnamedBackupJob:cfg.job,backupFormat:"tar-gzip-v1",backupVerified:"pending",backupStartedAt,backupUploadStartedAt:uploadStartedAt}})
+      method:"POST",headers:{"Content-Type":"application/json","X-Upload-Content-Type":mime,...(expectedSize===null?{}:{"X-Upload-Content-Length":String(expectedSize)})},
+      body:JSON.stringify({name:source?cfg.job+"-"+stamp+".zip":cfg.job+"-"+stamp+".tar.gz",mimeType:mime,parents:[folderId],appProperties:{unnamedBackupJob:cfg.job,backupFormat:format,backupVerified:"pending",backupStartedAt,backupUploadStartedAt:uploadStartedAt,...sourceProps}})
     });
     if(!init.ok) throw Error("Drive upload initialization failed (HTTP "+init.status+")");
     const location=init.headers.get("location");
@@ -135,7 +142,7 @@ function drive(cfg) {
     let offset=0;
     // Retain only the current compressed chunk until Drive acknowledges it.
     // When the total is unknown, use /*; the final request supplies the exact length.
-    async function sendChunk(data,total) {
+    async function sendChunk(data,total,final=false) {
       const start=offset,end=start+data.length;
       let attempts=0,query=false;
       while(attempts<6) {
@@ -145,7 +152,7 @@ function drive(cfg) {
             res=await request(location,{method:"PUT",headers:{"Content-Length":"0","Content-Range":"bytes */"+(total===null?"*":total)},body:Buffer.alloc(0)});
           } else {
             const body=data.subarray(offset-start);
-            res=await request(location,{method:"PUT",headers:{"Content-Type":MIME,"Content-Length":String(body.length),"Content-Range":"bytes "+offset+"-"+(end-1)+"/"+(total===null?"*":total)},body});
+            res=await request(location,{method:"PUT",headers:{"Content-Type":mime,"Content-Length":String(body.length),"Content-Range":"bytes "+offset+"-"+(end-1)+"/"+(total===null?"*":total)},body});
           }
         } catch(err) {
           query=true;await sleep(1000*++attempts);continue;
@@ -154,7 +161,7 @@ function drive(cfg) {
           await res.body?.cancel();query=true;await sleep(1000*++attempts);continue;
         }
         if(res.status===200||res.status===201) {
-          if(total===null)throw Error("Drive completed an upload before the final chunk");
+          if(!final)throw Error("Drive completed an upload before the final chunk");
           const completed=await res.json();
           offset=end;progress.update({uploadedBytes:offset},true);
           return completed;
@@ -170,7 +177,7 @@ function drive(cfg) {
         if(!Number.isSafeInteger(next)||next<start||next>end)throw Error("Drive acknowledgement outside the buffered chunk; retrying requires a fresh backup");
         if(next>offset)attempts=0;else attempts++;
         offset=next;progress.update({uploadedBytes:offset});
-        if(offset===end&&total===null)return null;
+        if(offset===end&&!final)return null;
         query=offset===end;
         if(attempts)await sleep(1000*attempts);
       }
@@ -181,24 +188,26 @@ function drive(cfg) {
     for await(const part of stream) {
       const data=Buffer.isBuffer(part)?part:Buffer.from(part);
       hash.update(data);size+=data.length;
+      if(expectedSize!==null&&size>expectedSize)throw Error("Source ZIP grew during transfer");
       let at=0;
       while(at<data.length) {
         // Keep one full chunk pending so an exactly aligned final chunk can carry the true total.
-        if(used===CHUNK){await sendChunk(buffer,null);buffer=Buffer.allocUnsafe(CHUNK);used=0;}
+        if(used===CHUNK){await sendChunk(buffer,expectedSize);buffer=Buffer.allocUnsafe(CHUNK);used=0;}
         const n=Math.min(CHUNK-used,data.length-at);
         data.copy(buffer,used,at,at+n);used+=n;at+=n;
       }
     }
     if(size<=0||used<=0)throw Error("Empty compressed archive");
+    if(expectedSize!==null&&size!==expectedSize)throw Error("Source ZIP length changed during transfer");
     progress.update({uploadTotalBytes:size,stage:"Finishing Google Drive upload"},true);
-    const completed=await sendChunk(buffer.subarray(0,used),size);
+    const completed=await sendChunk(buffer.subarray(0,used),size,true);
     progress.update({stage:"Verifying Google Drive archive"},true);
     if(!completed?.id||Number(completed.size)!==size||completed.md5Checksum!==hash.digest("hex"))throw Error("Drive upload verification failed; previous backups retained");
     // Only verified archives can trigger retention, including after a restart.
     const backupCompletedAt=new Date().toISOString();
     return json(API+"/"+encodeURIComponent(completed.id)+"?fields=id,size,md5Checksum,createdTime,name,appProperties",{
       method:"PATCH",headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({appProperties:{unnamedBackupJob:cfg.job,backupFormat:"tar-gzip-v1",backupVerified:"yes",backupStartedAt,backupUploadStartedAt:uploadStartedAt,backupCompletedAt}})
+      body:JSON.stringify({appProperties:{unnamedBackupJob:cfg.job,backupFormat:format,backupVerified:"yes",backupStartedAt,backupUploadStartedAt:uploadStartedAt,backupCompletedAt,...sourceProps}})
     });
   }
   async function prune(folderId) {
@@ -330,15 +339,92 @@ async function streamWorld(cfg,progress,consume) {
   } finally {conn.end();}
 }
 
+// Validate that the ZIP ends in a complete central-directory record. This is
+// a completion guard, not a full decompression/CRC or Minecraft consistency test.
+function completeZipTail(tail,size) {
+  if(!Number.isSafeInteger(size)||size<22||tail.length<22||tail.length>size)return false;
+  for(let i=tail.length-22;i>=0;i--){
+    if(tail.readUInt32LE(i)!==0x06054b50||i+22+tail.readUInt16LE(i+20)!==tail.length)continue;
+    if(tail.readUInt16LE(i+4)!==0||tail.readUInt16LE(i+6)!==0)return false;
+    const diskEntries=tail.readUInt16LE(i+8),entries=tail.readUInt16LE(i+10);
+    const dirSize=tail.readUInt32LE(i+12),dirOffset=tail.readUInt32LE(i+16);
+    // ZIP64 is deliberately rejected rather than accepting unchecked offsets.
+    return entries>0&&entries!==0xffff&&diskEntries===entries&&dirSize>0&&dirSize!==0xffffffff&&dirOffset!==0xffffffff&&dirOffset+dirSize===size-tail.length+i;
+  }
+  return false;
+}
+async function streamReadyZip(cfg,history,progress,consume) {
+  const {Client}=require("ssh2");
+  const conn=new Client();
+  let connectionError;
+  conn.on("error",err=>{connectionError=err;});
+  try {
+    await new Promise((resolve,reject)=>{
+      conn.once("ready",resolve);conn.once("error",reject);conn.once("close",()=>reject(Error("SFTP connection closed before ready")));
+      conn.connect({host:cfg.host,port:cfg.port,username:cfg.username,password:cfg.password,
+        hostVerifier:key=>crypto.createHash("sha256").update(key).digest("base64").replace(/=+$/,"")===cfg.fingerprint,
+        readyTimeout:30000,keepaliveInterval:15000,keepaliveCountMax:3});
+    });
+    const sftp=await new Promise((resolve,reject)=>conn.sftp((err,s)=>err?reject(err):resolve(s)));
+    const call=(method,...args)=>new Promise((resolve,reject)=>sftp[method](...args,(err,result)=>err?reject(err):resolve(result)));
+    const root=cfg.roots[0];
+    const rootInfo=await call("lstat",root);
+    if(!rootInfo.isDirectory())throw Error("BACKUP_ARCHIVE_DIR must be a directory");
+    const candidates=[];
+    for(const item of await call("readdir",root)){
+      const name=item.filename;
+      if(!/^Backup-world-[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}--[0-9]{2}-[0-9]{2}\.zip$/i.test(name))continue;
+      const remote=path.posix.join(root,name);
+      const info=await call("lstat",remote);
+      if(!info.isFile()||!Number.isSafeInteger(info.size)||info.size<22||!Number.isFinite(info.mtime))continue;
+      candidates.push({name,remote,size:info.size,mtime:info.mtime});
+    }
+    candidates.sort((a,b)=>b.mtime-a.mtime||b.name.localeCompare(a.name));
+    const candidate=candidates[0];
+    if(!candidate)return null;
+    // A quiet period plus EOCD and a final unchanged-file check guard against
+    // a plugin still writing the archive. Do not delete local snapshots.
+    if(Date.now()-candidate.mtime*1000<90000)return null;
+    const modifiedAt=new Date(candidate.mtime*1000).toISOString();
+    const key=crypto.createHash("sha256").update(candidate.name+"\0"+candidate.size+"\0"+candidate.mtime).digest("hex");
+    const already=history.some(f=>f.appProperties?.sourceArchiveKey===key);
+    const newestUploaded=Math.max(0,...history.map(f=>Date.parse(f.appProperties?.sourceArchiveModifiedAt||"")||0));
+    if(already||candidate.mtime*1000<newestUploaded)return null;
+    const tailStart=Math.max(0,candidate.size-65557);
+    const tailParts=[];
+    for await(const part of sftp.createReadStream(candidate.remote,{start:tailStart,end:candidate.size-1}))tailParts.push(part);
+    const tail=Buffer.concat(tailParts);
+    if(tail.length!==candidate.size-tailStart||!completeZipTail(tail,candidate.size))return null;
+    const unchanged=info=>info.isFile()&&info.size===candidate.size&&info.mtime===candidate.mtime;
+    if(!unchanged(await call("lstat",candidate.remote)))return null;
+    const startedAt=new Date().toISOString();
+    progress.begin("Streaming completed ZIP to Google Drive");
+    progress.update({sourceKind:"zip",sourceTotalBytes:candidate.size,uploadTotalBytes:candidate.size,filesTotal:1,transferStartedAt:Date.now()},true);
+    async function* read(){
+      let bytes=0;
+      for await(const data of sftp.createReadStream(candidate.remote)){
+        if(connectionError)throw connectionError;
+        bytes+=data.length;
+        if(bytes>candidate.size)throw Error("Source ZIP grew during transfer");
+        progress.update({sourceBytes:bytes});
+        yield data;
+      }
+      if(bytes!==candidate.size||!unchanged(await call("lstat",candidate.remote)))throw Error("Source ZIP changed during transfer");
+      progress.update({filesDone:1,sourceBytes:bytes},true);
+    }
+    return await consume(read(),startedAt,{name:candidate.name,size:candidate.size,key,modifiedAt});
+  } finally {conn.end();}
+}
+
 function createBackupService(env=process.env) {
-  const state={enabled:false,status:"Disabled",lastSuccess:null,nextBackup:null,retained:null,keep:null,progress:null,lastBytes:null};
+  const state={enabled:false,status:"Disabled",lastSuccess:null,nextBackup:null,retained:null,keep:null,progress:null,lastBytes:null,sourceMode:null};
   let cfg, timer, stopped=false, running=false, retryAt=0;
   const log=msg=>console.log("[Backup] "+msg);
   const progress=createProgress(state,log);
   try { cfg=getConfig(env); }
   catch(err) { state.status="Configuration required";log(err.message); }
   if(!cfg) return {start(){},stop(){},status:()=>({...state})};
-  state.enabled=true;state.keep=cfg.keep;state.status="Waiting";
+  state.enabled=true;state.keep=cfg.keep;state.sourceMode=cfg.mode;state.status="Waiting";
   const remote=drive(cfg);
   async function tick() {
     if(stopped||running||Date.now()<retryAt) return;
@@ -347,21 +433,28 @@ function createBackupService(env=process.env) {
       const folderId=await remote.folder();
       const history=await remote.files(folderId);
       const latest=history.filter(f=>f.md5Checksum&&Number(f.size)>0).sort((a,b)=>Date.parse(b.createdTime)-Date.parse(a.createdTime))[0];
-      if(latest) {state.lastSuccess=latest.createdTime;state.lastBytes=Number(latest.size);state.nextBackup=new Date(Date.parse(latest.createdTime)+PERIOD).toISOString();}
+      if(latest) {state.lastSuccess=latest.createdTime;state.lastBytes=Number(latest.size);state.nextBackup=cfg.mode==="zip"?null:new Date(Date.parse(latest.createdTime)+PERIOD).toISOString();}
       state.retained=history.length;
-      if(latest && Date.now()<Date.parse(latest.createdTime)+PERIOD) {state.status="Waiting";return;}
-      log("Starting "+cfg.job);
-      const backupStartedAt=new Date().toISOString();
-      progress.begin("Connecting to SFTP");
-      const uploaded=await streamWorld(cfg,progress,stream=>remote.upload(stream,folderId,progress,backupStartedAt));
+      let uploaded;
+      if(cfg.mode==="zip"){
+        state.status="Waiting for completed DriveBackupV2 ZIP";
+        uploaded=await streamReadyZip(cfg,history,progress,(stream,startedAt,source)=>remote.upload(stream,folderId,progress,startedAt,source));
+        if(!uploaded)return;
+      }else{
+        if(latest && Date.now()<Date.parse(latest.createdTime)+PERIOD) {state.status="Waiting";return;}
+        log("Starting "+cfg.job);
+        const backupStartedAt=new Date().toISOString();
+        progress.begin("Connecting to SFTP");
+        uploaded=await streamWorld(cfg,progress,stream=>remote.upload(stream,folderId,progress,backupStartedAt));
+      }
       if(!uploaded?.id||!Number(uploaded.size))throw Error("Missing verified archive metadata");
       const size=Number(uploaded.size);
       state.lastBytes=size;
       state.lastSuccess=uploaded.createdTime||new Date().toISOString();
-      state.nextBackup=new Date(Date.parse(state.lastSuccess)+PERIOD).toISOString();
+      state.nextBackup=cfg.mode==="zip"?null:new Date(Date.parse(state.lastSuccess)+PERIOD).toISOString();
       progress.update({stage:"Verified; rotating old backups"},true);
       state.retained=(await remote.prune(folderId)).length;
-      state.status="Waiting";progress.clear();
+      state.status=cfg.mode==="zip"?"Waiting for completed DriveBackupV2 ZIP":"Waiting";progress.clear();
       log("Verified "+size+" bytes; "+state.retained+" backup(s) retained");
     } catch(err) {
       state.status="Failed; retry in 15 minutes";progress.clear();
@@ -371,6 +464,6 @@ function createBackupService(env=process.env) {
       progress.clear();running=false;
     }
   }
-  return {start(){if(timer||stopped)return;log("Enabled: every 3 hours, "+cfg.keep+" copies");timer=setInterval(()=>void tick(),60000);void tick();},stop(){stopped=true;clearInterval(timer);},status:()=>({...state,progress:progressSnapshot(state.progress)})};
+  return {start(){if(timer||stopped)return;log("Enabled: "+(cfg.mode==="zip"?"watching completed DriveBackupV2 ZIPs every minute":"every 3 hours")+", "+cfg.keep+" copies");timer=setInterval(()=>void tick(),60000);void tick();},stop(){stopped=true;clearInterval(timer);},status:()=>({...state,progress:progressSnapshot(state.progress)})};
 }
-module.exports={createBackupService,getConfig,oldBackups,progressSnapshot,entryHeaders,padTar,drive};
+module.exports={createBackupService,getConfig,oldBackups,progressSnapshot,entryHeaders,padTar,drive,completeZipTail};

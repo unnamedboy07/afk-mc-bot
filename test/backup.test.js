@@ -41,11 +41,15 @@ test("stream upload uses unknown size for intermediate chunks and exact size for
   const size=2*chunk,ranges=[],updates=[];
   const session="https://www.googleapis.com/upload/session";
   let verified=false;
+  const startedAt=new Date(Date.now()-3600000).toISOString();
   const metadata={id:"archive",size:String(size),md5Checksum:hash,createdTime:"2026-12-09T00:00:00Z"};
   t.mock.method(globalThis,"fetch",async(url,opts)=>{
     if(url==="https://oauth2.googleapis.com/token")return Response.json({access_token:"fake",expires_in:3600});
     if(url.includes("uploadType=resumable")){
       assert.equal(opts.headers["X-Upload-Content-Length"],undefined);
+      const props=JSON.parse(opts.body).appProperties;
+      assert.equal(props.backupStartedAt,startedAt);
+      assert.ok(Date.parse(props.backupUploadStartedAt)>=Date.parse(startedAt));
       return new Response(null,{status:200,headers:{location:session}});
     }
     if(url===session){
@@ -58,13 +62,16 @@ test("stream upload uses unknown size for intermediate chunks and exact size for
       return Response.json(metadata);
     }
     if(opts.method==="PATCH"){
-      assert.equal(JSON.parse(opts.body).appProperties.backupVerified,"yes");verified=true;
+      const props=JSON.parse(opts.body).appProperties;
+      assert.equal(props.backupVerified,"yes");
+      assert.equal(props.backupStartedAt,startedAt);
+      assert.ok(Date.parse(props.backupCompletedAt)>=Date.parse(props.backupUploadStartedAt));verified=true;
       return Response.json(metadata);
     }
     throw Error("Unexpected mocked URL");
   });
   async function* source(){yield one;yield two;}
-  const result=await drive(getConfig(env)).upload(source(),"folder",{update(p){updates.push(p);}});
+  const result=await drive(getConfig(env)).upload(source(),"folder",{update(p){updates.push(p);}},startedAt);
   assert.deepEqual(ranges,["bytes 0-"+(chunk-1)+"/*","bytes "+chunk+"-"+(size-1)+"/"+size]);
   assert.equal(result.id,"archive");assert.equal(verified,true);
   assert.ok(updates.some(p=>p.uploadedBytes===size));assert.ok(updates.some(p=>p.uploadTotalBytes===size));

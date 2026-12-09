@@ -5,7 +5,6 @@ process.on("uncaughtExceptionMonitor", (err, origin) => {
 });
 const express = require("express");
 const readline = require("readline");
-const {createHash,timingSafeEqual}=require("node:crypto");
 const { getServerConfigs } = require("./server-config");
 const { createSession } = require("./session");
 const settings = require("./settings.json");
@@ -113,35 +112,15 @@ app.get("/download-world",async(req,res)=>{
 });
 
 app.get("/ping", (req, res) => res.send("pong"));
-app.get("/api/backup", (req, res) => res.set("Cache-Control","no-store").json({...backup.status(),manualUploadConfigured:uploadAdmin.enabled}));
-// A separate opt-in credential protects the public dashboard's upload action.
-// No password in URLs, logs, HTML, localStorage or response payloads.
-function createUploadAdmin(raw,now=Date.now){
-  const enabled=typeof raw==="string"&&raw.length>=16&&raw.length<=256;
-  const digest=value=>createHash("sha256").update(value).digest();
-  const expected=enabled?digest(raw):null;
-  let failures=[];
-  return {enabled,authorize(value){
-    if(!enabled)return {ok:false,status:503,message:"Manual upload requires BACKUP_ADMIN_PASSWORD (16–256 characters)."};
-    const time=now();
-    failures=failures.filter(t=>t>time-60000);
-    if(failures.length>=8)return {ok:false,status:429,message:"Too many failed attempts. Try again in one minute."};
-    const correct=typeof value==="string"&&value.length<=256&&timingSafeEqual(digest(value),expected);
-    if(!correct){failures.push(time);return {ok:false,status:401,message:"Incorrect backup admin password."};}
-    return {ok:true};
-  }};
-}
-const uploadAdmin=createUploadAdmin(process.env.BACKUP_ADMIN_PASSWORD);
-if(process.env.BACKUP_ADMIN_PASSWORD&&!uploadAdmin.enabled)console.warn("[Backup] Manual web uploads disabled: BACKUP_ADMIN_PASSWORD must be 16–256 characters");
+app.get("/api/backup", (req, res) => res.set("Cache-Control","no-store").json(backup.status()));
+// Public, rate-limited check for a new completed ZIP. The backup service
+// enforces single-flight, completion checks and source archive deduplication.
 app.post("/api/backup/force",(req,res)=>{
   res.set("Cache-Control","no-store");
   if(!req.is("application/json"))return res.status(415).json({message:"JSON request required."});
-  const auth=uploadAdmin.authorize(req.body?.password);
-  if(!auth.ok)return res.status(auth.status).json({message:auth.message});
   const result=backup.forceUpload();
   return res.status(result.accepted?202:result.code==="cooldown"?429:409).json(result);
 });
-
 app.get("/api/servers", (req, res) => res.json(sessions.map(s => s.status())));
 const escape = value => String(value).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 function overview(req, res) {
@@ -150,7 +129,7 @@ function overview(req, res) {
   <div class="backup-label"><small id="backup-source-label">World processed</small><strong id="backup-source-percent"></strong></div><progress class="backup-meter" id="backup-source-meter" max="100" aria-label="World processing progress"></progress>
   <div class="backup-label"><small>Google Drive upload</small><strong id="backup-upload-percent"></strong></div><progress class="backup-meter" id="backup-upload-meter" max="100" aria-label="Google Drive upload progress"></progress>
   <div class="backup-grid"><div><small id="backup-read-label">World read</small><strong id="backup-read">—</strong></div><div><small id="backup-remaining-label">World remaining</small><strong id="backup-remaining">—</strong></div><div><small>Read speed (avg.)</small><strong id="backup-read-speed">—</strong></div><div><small>Uploaded to Drive</small><strong id="backup-uploaded">—</strong></div><div><small>Upload speed (avg.)</small><strong id="backup-upload-speed">—</strong></div><div><small>Upload remaining</small><strong id="backup-upload-left">—</strong></div><div><small id="backup-eta-label">World ETA (est.)</small><strong id="backup-eta">—</strong></div><div><small>Upload ETA (est.)</small><strong id="backup-upload-eta">—</strong></div><div><small>Elapsed</small><strong id="backup-elapsed">—</strong></div><div><small>Files read</small><strong id="backup-files">—</strong></div></div>
-  <small id="backup-note"></small></div><p id="backup-detail"></p>${uploadAdmin.enabled?'<form class="force-form" id="force-upload-form"><input type="password" id="force-upload-password" placeholder="Backup admin password" aria-label="Backup admin password" autocomplete="off" maxlength="256" required><button type="submit" id="force-upload-button" disabled>Force Upload Now</button></form><p class="force-message" id="force-upload-message" role="status"></p><p class="force-message" id="force-upload-result" role="status"></p>':'<p class="download-note">Manual upload disabled. Configure BACKUP_ADMIN_PASSWORD to enable.</p>'}<div class="download-list"><h3>Download backups</h3><p id="download-status" class="download-note" role="status">Loading shared backups...</p><div id="download-list"></div></div></section><small>Each server runs independently. Bot status refreshes every 5 seconds; backup progress every 2 seconds.</small><p id="notice" role="status"></p></main><script>
+  <small id="backup-note"></small></div><p id="backup-detail"></p><form class="force-form" id="force-upload-form"><button type="submit" id="force-upload-button" disabled>Force Upload Now</button></form><p class="force-message" id="force-upload-message" role="status"></p><p class="force-message" id="force-upload-result" role="status"></p><div class="download-list"><h3>Download backups</h3><p id="download-status" class="download-note" role="status">Loading shared backups...</p><div id="download-list"></div></div></section><small>Each server runs independently. Bot status refreshes every 5 seconds; backup progress every 2 seconds.</small><p id="notice" role="status"></p></main><script>
   async function refresh(){try{const response=await fetch('/api/servers');if(!response.ok)throw Error('Status unavailable');const data=await response.json();document.getElementById('count').textContent=data.filter(s=>s.connected).length+' / '+data.length+' connected';for(const s of data){const card=document.getElementById('card-'+s.id);const status=card.querySelector('.status');status.textContent=s.connected?'Connected':s.running?'Disconnected / connecting':'Stopped';status.className='status '+(s.connected?'online':'offline');card.querySelector('.details').textContent='Reconnect attempts: '+s.reconnectAttempts;card.querySelector('[data-action=start]').disabled=s.running;card.querySelector('[data-action=stop]').disabled=!s.running;}}catch(e){document.getElementById('count').textContent='Status unavailable';}}
   document.getElementById('servers').addEventListener('click',async e=>{const action=e.target.dataset.action;if(!action)return;const id=e.target.closest('.card').id.slice(5);try{e.target.disabled=true;const res=await fetch('/servers/'+id+'/'+action,{method:'POST'});const data=await res.json();document.getElementById('notice').textContent=data.msg|| (data.success?'Updated':'Request failed');}catch(err){document.getElementById('notice').textContent=err.message;}finally{await refresh();}});
   const el=id=>document.getElementById(id);
@@ -164,10 +143,8 @@ function overview(req, res) {
     e.preventDefault();
     if(forceSubmitting||!forceReady)return;
     forceSubmitting=true;updateForceButton();
-    const input=el('force-upload-password'),password=input.value;
-    input.value='';
     try{
-      const r=await fetch('/api/backup/force',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password}),cache:'no-store'});
+      const r=await fetch('/api/backup/force',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}',cache:'no-store'});
       const data=await r.json();
       el('force-upload-message').textContent=data.message||'Request unavailable.';
       if(r.ok){forceReady=false;el('force-upload-result').textContent='Checking for a completed ZIP…';}
@@ -181,7 +158,7 @@ function overview(req, res) {
       const r=await fetch('/api/backup',{cache:'no-store'});if(!r.ok)throw Error('Status unavailable');
       const b=await r.json(),p=b.progress;
       el('backup-status').textContent=b.status;
-      forceReady=Boolean(b.enabled&&b.sourceMode==='zip'&&!b.running&&b.manualUploadConfigured);updateForceButton();
+      forceReady=Boolean(b.enabled&&b.sourceMode==='zip'&&!b.running);updateForceButton();
       if(forceForm&&b.lastManualCheck)el('force-upload-result').textContent=new Date(b.lastManualCheck.at).toLocaleTimeString()+' — '+b.lastManualCheck.status;
       el('backup-detail').textContent='Last: '+(b.lastSuccess?new Date(b.lastSuccess).toLocaleString():'—')+' | Next: '+(b.nextBackup?new Date(b.nextBackup).toLocaleString():'—')+' | Retained: '+(b.retained??'—')+'/'+(b.keep??'—')+' | Last archive: '+fmtBytes(b.lastBytes);
       el('backup-progress').hidden=!p;

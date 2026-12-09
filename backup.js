@@ -1,11 +1,9 @@
 "use strict";
-const fs = require("node:fs");
-const fsp = require("node:fs/promises");
 const path = require("node:path");
-const os = require("node:os");
 const crypto = require("node:crypto");
+const { Readable } = require("node:stream");
 const { pipeline } = require("node:stream/promises");
-const { spawn } = require("node:child_process");
+const { createGzip } = require("node:zlib");
 const PERIOD = 3 * 60 * 60 * 1000;
 const RETRY = 15 * 60 * 1000;
 const CHUNK = 8 * 1024 * 1024;
@@ -34,13 +32,51 @@ function getConfig(env) {
   return { job, roots, keep: positiveInt(env.BACKUP_KEEP, 6, 2, 100), host:env.SFTP_HOST,
     port: positiveInt(env.SFTP_PORT, 22, 1, 65535), username:env.SFTP_USERNAME,
     password:env.SFTP_PASSWORD, fingerprint, clientId:env.GOOGLE_CLIENT_ID,
-    clientSecret:env.GOOGLE_CLIENT_SECRET, refreshToken:env.GOOGLE_REFRESH_TOKEN,
-    tempDir:env.BACKUP_TEMP_DIR || os.tmpdir() };
+    clientSecret:env.GOOGLE_CLIENT_SECRET, refreshToken:env.GOOGLE_REFRESH_TOKEN };
 }
 function oldBackups(files, keep) {
   return [...files].sort((a,b)=> Date.parse(b.createdTime)-Date.parse(a.createdTime) || b.id.localeCompare(a.id)).slice(keep);
 }
 function sleep(ms) { return new Promise(resolve=>setTimeout(resolve,ms)); }
+// The upload total is intentionally unknown until the gzip stream ends.
+function progressSnapshot(p, now=Date.now()) {
+  if(!p) return null;
+  const elapsedSeconds=Math.max(0,(now-p.startedAt)/1000);
+  const transferSeconds=p.transferStartedAt===null?0:Math.max(0,(now-p.transferStartedAt)/1000);
+  const sourceRemainingBytes=p.sourceTotalBytes===null?null:Math.max(0,p.sourceTotalBytes-p.sourceBytes);
+  const uploadRemainingBytes=p.uploadTotalBytes===null?null:Math.max(0,p.uploadTotalBytes-p.uploadedBytes);
+  const sourceSpeedBytesPerSecond=transferSeconds>0?p.sourceBytes/transferSeconds:0;
+  const uploadSpeedBytesPerSecond=transferSeconds>0?p.uploadedBytes/transferSeconds:0;
+  const percent=(done,total)=>total>0?Math.min(100,100*done/total):null;
+  return {...p,elapsedSeconds:Math.floor(elapsedSeconds),sourceRemainingBytes,uploadRemainingBytes,sourceSpeedBytesPerSecond,uploadSpeedBytesPerSecond,
+    sourcePercent:percent(p.sourceBytes,p.sourceTotalBytes),uploadPercent:percent(p.uploadedBytes,p.uploadTotalBytes),
+    sourceEtaSeconds:sourceRemainingBytes===0?0:sourceRemainingBytes!==null&&sourceSpeedBytesPerSecond>0?Math.ceil(sourceRemainingBytes/sourceSpeedBytesPerSecond):null,
+    uploadEtaSeconds:uploadRemainingBytes===0?0:uploadRemainingBytes!==null&&uploadSpeedBytesPerSecond>0?Math.ceil(uploadRemainingBytes/uploadSpeedBytesPerSecond):null};
+}
+function createProgress(state,log) {
+  let lastLog=0;
+  function begin(stage) {
+    const now=Date.now();
+    state.status=stage;
+    state.progress={stage,startedAt:now,transferStartedAt:null,updatedAt:now,sourceBytes:0,sourceTotalBytes:null,uploadedBytes:0,uploadTotalBytes:null,filesDone:0,filesScanned:0,filesTotal:null};
+    lastLog=now;
+    log(stage);
+  }
+  function update(patch={},force=false) {
+    if(!state.progress)return;
+    const now=Date.now();
+    Object.assign(state.progress,patch,{updatedAt:now});
+    state.status=state.progress.stage;
+    if(force||now-lastLog>=15000) {
+      const p=progressSnapshot(state.progress,now);
+      const mib=n=>(n/1048576).toFixed(2)+" MiB";
+      if(p.stage==="Scanning world files") log("Scanning: "+p.filesScanned+" files found");
+      else log(p.stage+": world "+mib(p.sourceBytes)+(p.sourceTotalBytes===null?"":" / "+mib(p.sourceTotalBytes))+(p.sourcePercent===null?"":" ("+p.sourcePercent.toFixed(1)+"%)")+" | "+mib(p.sourceSpeedBytesPerSecond)+"/s | Drive "+mib(p.uploadedBytes)+(p.uploadTotalBytes===null?"":" / "+mib(p.uploadTotalBytes))+" | "+mib(p.uploadSpeedBytesPerSecond)+"/s"+(p.sourceEtaSeconds===null?"":" | world ETA "+p.sourceEtaSeconds+"s")+(p.filesTotal===null?"":" | "+p.filesDone+"/"+p.filesTotal+" files"));
+      lastLog=now;
+    }
+  }
+  return {begin,update,clear(){state.progress=null;}};
+}
 function drive(cfg) {
   let access, expires = 0;
   async function token() {
@@ -85,56 +121,83 @@ function drive(cfg) {
     if(!/^[\w-]+$/.test(id)) throw Error("Invalid Drive folder ID");
     return list("'"+id+"' in parents and trashed = false and mimeType = '"+MIME+"' and "+tag+" and appProperties has { key='backupFormat' and value='tar-gzip-v1' } and appProperties has { key='backupVerified' and value='yes' }");
   }
-  async function upload(local,folderId,hash,size) {
+  async function upload(stream,folderId,progress) {
     const stamp=new Date().toISOString().replace(/[:.]/g,"-");
     const init=await request(UPLOAD+"?uploadType=resumable&fields=id,size,md5Checksum,createdTime,name",{
-      method:"POST",headers:{"Content-Type":"application/json","X-Upload-Content-Type":MIME,"X-Upload-Content-Length":String(size)},
+      method:"POST",headers:{"Content-Type":"application/json","X-Upload-Content-Type":MIME},
       body:JSON.stringify({name:cfg.job+"-"+stamp+".tar.gz",mimeType:MIME,parents:[folderId],appProperties:{unnamedBackupJob:cfg.job,backupFormat:"tar-gzip-v1",backupVerified:"pending"}})
     });
     if(!init.ok) throw Error("Drive upload initialization failed (HTTP "+init.status+")");
     const location=init.headers.get("location");
     if(!location || new URL(location).protocol!=="https:" || new URL(location).hostname!=="www.googleapis.com") throw Error("Unexpected resumable upload endpoint");
-    const fd=await fsp.open(local,"r");
-    let offset=0, failures=0, completed;
-    try {
-      while(offset<size && !completed) {
-        const end=Math.min(offset+CHUNK,size);
-        const body=Buffer.allocUnsafe(end-offset);
-        const {bytesRead}=await fd.read(body,0,body.length,offset);
-        if(bytesRead!==body.length) throw Error("Local archive changed during upload");
+    await init.body?.cancel();
+    let offset=0;
+    // Retain only the current compressed chunk until Drive acknowledges it.
+    // When the total is unknown, use /*; the final request supplies the exact length.
+    async function sendChunk(data,total) {
+      const start=offset,end=start+data.length;
+      let attempts=0,query=false;
+      while(attempts<6) {
         let res;
         try {
-          res=await request(location,{method:"PUT",headers:{"Content-Type":MIME,"Content-Length":String(body.length),"Content-Range":"bytes "+offset+"-"+(end-1)+"/"+size},body});
+          if(query) {
+            res=await request(location,{method:"PUT",headers:{"Content-Length":"0","Content-Range":"bytes */"+(total===null?"*":total)},body:Buffer.alloc(0)});
+          } else {
+            const body=data.subarray(offset-start);
+            res=await request(location,{method:"PUT",headers:{"Content-Type":MIME,"Content-Length":String(body.length),"Content-Range":"bytes "+offset+"-"+(end-1)+"/"+(total===null?"*":total)},body});
+          }
         } catch(err) {
-          if(++failures>5) throw Error("Drive upload interrupted repeatedly");
-          await sleep(1000*failures);
+          query=true;await sleep(1000*++attempts);continue;
         }
-        if(!res || res.status===429 || res.status>=500) {
-          if(res && ++failures>5) throw Error("Drive upload failed repeatedly (HTTP "+res.status+")");
-          if(res) await res.body?.cancel();
-          await sleep(1000*failures);
-          res=await request(location,{method:"PUT",headers:{"Content-Length":"0","Content-Range":"bytes */"+size},body:Buffer.alloc(0)});
+        if(res.status===429||res.status>=500) {
+          await res.body?.cancel();query=true;await sleep(1000*++attempts);continue;
         }
-        if(res.status===200 || res.status===201) { completed=await res.json();break; }
-        if(res.status!==308) throw Error("Drive upload failed (HTTP "+res.status+")");
+        if(res.status===200||res.status===201) {
+          if(total===null)throw Error("Drive completed an upload before the final chunk");
+          const completed=await res.json();
+          offset=end;progress.update({uploadedBytes:offset},true);
+          return completed;
+        }
+        if(res.status!==308) {
+          await res.body?.cancel();
+          throw Error("Drive upload failed (HTTP "+res.status+")");
+        }
         const range=res.headers.get("range");
-        const match=range && /^bytes=0-(\d+)$/.exec(range);
+        const match=range&&/^bytes=0-(\d+)$/.exec(range);
         const next=match?Number(match[1])+1:0;
-        if(next<0 || next>size) throw Error("Invalid Drive upload range");
-        if(next<=offset && ++failures>5) throw Error("Drive upload made no progress");
-        if(next>offset) failures=0;
-        offset=next;
         await res.body?.cancel();
+        if(!Number.isSafeInteger(next)||next<start||next>end)throw Error("Drive acknowledgement outside the buffered chunk; retrying requires a fresh backup");
+        if(next>offset)attempts=0;else attempts++;
+        offset=next;progress.update({uploadedBytes:offset});
+        if(offset===end&&total===null)return null;
+        query=offset===end;
+        if(attempts)await sleep(1000*attempts);
       }
-    } finally { await fd.close(); }
-    if(!completed?.id || Number(completed.size)!==size || completed.md5Checksum!==hash) throw Error("Drive upload verification failed; previous backups retained");
-    // Mark an archive verified only after the returned checksum AND size match.
-    // Pending uploads cannot trigger rotation, even after an app restart.
-    const marked=await json(API+"/"+encodeURIComponent(completed.id)+"?fields=id,size,md5Checksum,createdTime,name",{
+      throw Error("Drive upload made no progress after repeated attempts");
+    }
+    const hash=crypto.createHash("md5");
+    let buffer=Buffer.allocUnsafe(CHUNK),used=0,size=0;
+    for await(const part of stream) {
+      const data=Buffer.isBuffer(part)?part:Buffer.from(part);
+      hash.update(data);size+=data.length;
+      let at=0;
+      while(at<data.length) {
+        // Keep one full chunk pending so an exactly aligned final chunk can carry the true total.
+        if(used===CHUNK){await sendChunk(buffer,null);buffer=Buffer.allocUnsafe(CHUNK);used=0;}
+        const n=Math.min(CHUNK-used,data.length-at);
+        data.copy(buffer,used,at,at+n);used+=n;at+=n;
+      }
+    }
+    if(size<=0||used<=0)throw Error("Empty compressed archive");
+    progress.update({uploadTotalBytes:size,stage:"Finishing Google Drive upload"},true);
+    const completed=await sendChunk(buffer.subarray(0,used),size);
+    progress.update({stage:"Verifying Google Drive archive"},true);
+    if(!completed?.id||Number(completed.size)!==size||completed.md5Checksum!==hash.digest("hex"))throw Error("Drive upload verification failed; previous backups retained");
+    // Only verified archives can trigger retention, including after a restart.
+    return json(API+"/"+encodeURIComponent(completed.id)+"?fields=id,size,md5Checksum,createdTime,name",{
       method:"PATCH",headers:{"Content-Type":"application/json"},
       body:JSON.stringify({appProperties:{unnamedBackupJob:cfg.job,backupFormat:"tar-gzip-v1",backupVerified:"yes"}})
     });
-    return marked;
   }
   async function prune(folderId) {
     const history=await files(folderId);
@@ -150,8 +213,43 @@ function drive(cfg) {
   }
   return {folder,files,upload,prune};
 }
-async function copyWorld(cfg, stage, log) {
-  const { Client }=require("ssh2"); // Lazy load: disabled backups never affect bots.
+// Minimal POSIX ustar/PAX archive encoding: no temporary files or extra dependencies.
+function tarHeader(name,size,mtime,type) {
+  const h=Buffer.alloc(512);
+  function write(value,at,len){const b=Buffer.from(value,"utf8");if(b.length>len)throw Error("Tar header field too long");b.copy(h,at);}
+  function octal(value,at,len) {
+    if(!Number.isSafeInteger(value)||value<0)throw Error("Invalid tar metadata");
+    const v=value.toString(8);
+    if(v.length>=len)throw Error("Tar entry exceeds supported size");
+    write(v.padStart(len-1,"0")+"\0",at,len);
+  }
+  write(name,0,100);octal(type==="5"?0o755:0o644,100,8);
+  octal(0,108,8);octal(0,116,8);octal(size,124,12);octal(mtime,136,12);
+  h.fill(32,148,156);write(type,156,1);write("ustar\0",257,6);write("00",263,2);
+  const checksum=h.reduce((a,b)=>a+b,0);
+  write(checksum.toString(8).padStart(6,"0")+"\0 ",148,8);
+  return h;
+}
+function paxRecord(key,value) {
+  const body=" "+key+"="+value+"\n";
+  const bodyLen=Buffer.byteLength(body);
+  let len=bodyLen+1;
+  while(String(len).length+bodyLen!==len)len=String(len).length+bodyLen;
+  return Buffer.from(String(len)+body);
+}
+function padTar(size){return Buffer.alloc((512-size%512)%512);}
+function* entryHeaders(name,size,mtime,type,index) {
+  // PAX path preserves long names and non-ASCII names losslessly.
+  if(Buffer.byteLength(name)>100||! /^[\x20-\x7e]+$/.test(name)) {
+    const rec=paxRecord("path",name);
+    yield tarHeader("PaxHeaders/entry-"+index,rec.length,mtime,"x");
+    yield rec;yield padTar(rec.length);
+    name="PaxEntry-"+index+(type==="5"?"/":"");
+  }
+  yield tarHeader(name,size,mtime,type);
+}
+async function streamWorld(cfg,progress,consume) {
+  const { Client }=require("ssh2");
   const conn=new Client();
   let connectionError;
   conn.on("error",err=>{connectionError=err;});
@@ -164,49 +262,77 @@ async function copyWorld(cfg, stage, log) {
     });
     const sftp=await new Promise((resolve,reject)=>conn.sftp((err,s)=>err?reject(err):resolve(s)));
     const call=(method,...args)=>new Promise((resolve,reject)=>sftp[method](...args,(err,result)=>err?reject(err):resolve(result)));
-    let count=0, bytes=0;
-    async function copy(remote,local) {
-      if(connectionError) throw connectionError;
+    const plan=[];let total=0,files=0;
+    progress.update({stage:"Scanning world files"},true);
+    async function scan(remote,relative) {
+      if(connectionError)throw connectionError;
       const info=await call("lstat",remote);
       if(info.isDirectory()) {
-        await fsp.mkdir(local,{recursive:true,mode:0o700});
+        plan.push({remote,relative,dir:true,mtime:info.mtime});
         for(const item of await call("readdir",remote)) {
           const name=item.filename;
-          if(name==="."||name===".."||name==="session.lock") continue;
-          if(!name || name.includes("/") || name.includes("\\") || name.includes("\0")) throw Error("Unsafe remote file name");
-          await copy(path.posix.join(remote,name),path.join(local,name));
+          if(name==="."||name===".."||name==="session.lock")continue;
+          if(!name||name.includes("/")||name.includes("\\")||name.includes("\0"))throw Error("Unsafe remote file name");
+          await scan(path.posix.join(remote,name),relative+"/"+name);
         }
       } else if(info.isFile()) {
-        // Check the size and mtime before and after each read; abort if detected changes.
-        await pipeline(sftp.createReadStream(remote),fs.createWriteStream(local,{mode:0o600,flags:"wx"}));
-        const after=await call("lstat",remote);
-        const saved=await fsp.stat(local);
-        if(!after.isFile() || saved.size!==info.size || after.size!==info.size || after.mtime!==info.mtime) throw Error("A source file changed during backup: "+path.posix.basename(remote));
-        count++;bytes+=saved.size;
+        if(!Number.isSafeInteger(info.size)||info.size<0)throw Error("Invalid remote file size");
+        plan.push({remote,relative,dir:false,size:info.size});
+        total+=info.size;progress.update({filesScanned:++files});
       } else throw Error("Unsupported source entry (symlink or special file): "+path.posix.basename(remote));
     }
-    for(const root of cfg.roots) await copy(root,path.join(stage,path.posix.basename(root)));
-    if(!count) throw Error("No source files found");
-    log("Downloaded "+count+" files ("+bytes+" bytes)");
-  } finally { conn.end(); }
-}
-async function makeArchive(stage, archive) {
-  await new Promise((resolve,reject)=>{
-    const tar=spawn("tar",["-czf",archive,"-C",stage,"."],{stdio:["ignore","ignore","pipe"]});
-    let stderr="";
-    tar.stderr.on("data",b=>{if(stderr.length<2000) stderr+=b.toString();});
-    tar.once("error",err=>reject(Error("Cannot run tar: "+err.message)));
-    tar.once("exit",(code,signal)=>code===0?resolve():reject(Error("Archive creation failed ("+(signal||code)+"): "+stderr.slice(0,2000))));
-  });
-  const hash=crypto.createHash("md5");
-  for await(const chunk of fs.createReadStream(archive)) hash.update(chunk);
-  return {size:(await fsp.stat(archive)).size,hash:hash.digest("hex")};
+    for(const root of cfg.roots)await scan(root,"./"+path.posix.basename(root));
+    if(!files)throw Error("No source files found");
+    progress.update({stage:"Streaming world to Google Drive",sourceTotalBytes:total,filesTotal:files,transferStartedAt:Date.now()},true);
+    async function* archive() {
+      let bytes=0,count=0,index=0;
+      for(const item of plan) {
+        if(connectionError)throw connectionError;
+        index++;
+        const info=await call("lstat",item.remote);
+        const mtime=Number.isSafeInteger(info.mtime)&&info.mtime>=0?info.mtime:0;
+        if(item.dir) {
+          if(!info.isDirectory())throw Error("Source directory changed during backup");
+          yield* entryHeaders(item.relative+"/",0,mtime,"5",index);continue;
+        }
+        if(!info.isFile()||!Number.isSafeInteger(info.size)||info.size<0)throw Error("Source file changed type or size is invalid");
+        total+=info.size-item.size;progress.update({sourceTotalBytes:total});
+        yield* entryHeaders(item.relative,info.size,mtime,"0",index);
+        let read=0;
+        for await(const data of sftp.createReadStream(item.remote)) {
+          read+=data.length;
+          if(read>info.size)throw Error("A source file grew during backup: "+path.posix.basename(item.remote));
+          progress.update({sourceBytes:bytes+read});
+          yield data;
+        }
+        const after=await call("lstat",item.remote);
+        if(!after.isFile()||read!==info.size||after.size!==info.size||after.mtime!==info.mtime)throw Error("A source file changed during backup: "+path.posix.basename(item.remote));
+        bytes+=read;count++;
+        progress.update({sourceBytes:bytes,filesDone:count});
+        yield padTar(read);
+      }
+      yield Buffer.alloc(1024);
+      progress.update({sourceBytes:bytes,filesDone:count},true);
+    }
+    const source=Readable.from(archive(),{objectMode:false,highWaterMark:65536});
+    const gzip=createGzip({level:6});
+    const pumping=pipeline(source,gzip);
+    pumping.catch(()=>{}); // Also awaited below; avoid a transient unhandled rejection.
+    try {
+      const result=await consume(gzip);
+      await pumping;
+      return result;
+    } finally {
+      source.destroy();gzip.destroy();
+    }
+  } finally {conn.end();}
 }
 
 function createBackupService(env=process.env) {
-  const state={enabled:false,status:"Disabled",lastSuccess:null,nextBackup:null,retained:null,keep:null};
+  const state={enabled:false,status:"Disabled",lastSuccess:null,nextBackup:null,retained:null,keep:null,progress:null,lastBytes:null};
   let cfg, timer, stopped=false, running=false, retryAt=0;
   const log=msg=>console.log("[Backup] "+msg);
+  const progress=createProgress(state,log);
   try { cfg=getConfig(env); }
   catch(err) { state.status="Configuration required";log(err.message); }
   if(!cfg) return {start(){},stop(){},status:()=>({...state})};
@@ -215,43 +341,33 @@ function createBackupService(env=process.env) {
   async function tick() {
     if(stopped||running||Date.now()<retryAt) return;
     running=true;
-    let tmp;
     try {
       const folderId=await remote.folder();
       const history=await remote.files(folderId);
       const latest=history.filter(f=>f.md5Checksum&&Number(f.size)>0).sort((a,b)=>Date.parse(b.createdTime)-Date.parse(a.createdTime))[0];
-      if(latest) {state.lastSuccess=latest.createdTime;state.nextBackup=new Date(Date.parse(latest.createdTime)+PERIOD).toISOString();}
+      if(latest) {state.lastSuccess=latest.createdTime;state.lastBytes=Number(latest.size);state.nextBackup=new Date(Date.parse(latest.createdTime)+PERIOD).toISOString();}
       state.retained=history.length;
       if(latest && Date.now()<Date.parse(latest.createdTime)+PERIOD) {state.status="Waiting";return;}
-      state.status="Downloading world";log("Starting "+cfg.job);
-      await fsp.mkdir(cfg.tempDir,{recursive:true});
-      tmp=await fsp.mkdtemp(path.join(cfg.tempDir,"unnamed-backup-"));
-      const stage=path.join(tmp,"worlds");await fsp.mkdir(stage,{mode:0o700});
-      await copyWorld(cfg,stage,log);
-      if(stopped) return;
-      state.status="Compressing";
-      const archive=path.join(tmp,"backup.tar.gz");
-      const {size,hash}=await makeArchive(stage,archive);
-      if(size<=0) throw Error("Empty archive");
-      await fsp.rm(stage,{recursive:true,force:true});
-      if(stopped) return;
-      state.status="Uploading to Google Drive";
-      const uploaded=await remote.upload(archive,folderId,hash,size);
+      log("Starting "+cfg.job);
+      progress.begin("Connecting to SFTP");
+      const uploaded=await streamWorld(cfg,progress,stream=>remote.upload(stream,folderId,progress));
+      if(!uploaded?.id||!Number(uploaded.size))throw Error("Missing verified archive metadata");
+      const size=Number(uploaded.size);
+      state.lastBytes=size;
       state.lastSuccess=uploaded.createdTime||new Date().toISOString();
       state.nextBackup=new Date(Date.parse(state.lastSuccess)+PERIOD).toISOString();
-      state.status="Verified; rotating old backups";
+      progress.update({stage:"Verified; rotating old backups"},true);
       state.retained=(await remote.prune(folderId)).length;
-      state.status="Waiting";
+      state.status="Waiting";progress.clear();
       log("Verified "+size+" bytes; "+state.retained+" backup(s) retained");
     } catch(err) {
-      state.status="Failed; retry in 15 minutes";
+      state.status="Failed; retry in 15 minutes";progress.clear();
       retryAt=Date.now()+RETRY;state.nextBackup=new Date(retryAt).toISOString();
       log("Backup failed: "+err.message);
     } finally {
-      if(tmp) await fsp.rm(tmp,{recursive:true,force:true}).catch(err=>log("Temporary cleanup failed: "+err.message));
-      running=false;
+      progress.clear();running=false;
     }
   }
-  return {start(){if(timer||stopped)return;log("Enabled: every 3 hours, "+cfg.keep+" copies");timer=setInterval(()=>void tick(),60000);void tick();},stop(){stopped=true;clearInterval(timer);},status:()=>({...state})};
+  return {start(){if(timer||stopped)return;log("Enabled: every 3 hours, "+cfg.keep+" copies");timer=setInterval(()=>void tick(),60000);void tick();},stop(){stopped=true;clearInterval(timer);},status:()=>({...state,progress:progressSnapshot(state.progress)})};
 }
-module.exports={createBackupService,getConfig,oldBackups};
+module.exports={createBackupService,getConfig,oldBackups,progressSnapshot,entryHeaders,padTar,drive};

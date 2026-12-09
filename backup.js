@@ -121,11 +121,12 @@ function drive(cfg) {
     if(!/^[\w-]+$/.test(id)) throw Error("Invalid Drive folder ID");
     return list("'"+id+"' in parents and trashed = false and mimeType = '"+MIME+"' and "+tag+" and appProperties has { key='backupFormat' and value='tar-gzip-v1' } and appProperties has { key='backupVerified' and value='yes' }",fields);
   }
-  async function upload(stream,folderId,progress) {
-    const stamp=new Date().toISOString().replace(/[:.]/g,"-");
+  async function upload(stream,folderId,progress,backupStartedAt=new Date().toISOString()) {
+    const uploadStartedAt=new Date().toISOString();
+    const stamp=uploadStartedAt.replace(/[:.]/g,"-");
     const init=await request(UPLOAD+"?uploadType=resumable&fields=id,size,md5Checksum,createdTime,name",{
       method:"POST",headers:{"Content-Type":"application/json","X-Upload-Content-Type":MIME},
-      body:JSON.stringify({name:cfg.job+"-"+stamp+".tar.gz",mimeType:MIME,parents:[folderId],appProperties:{unnamedBackupJob:cfg.job,backupFormat:"tar-gzip-v1",backupVerified:"pending"}})
+      body:JSON.stringify({name:cfg.job+"-"+stamp+".tar.gz",mimeType:MIME,parents:[folderId],appProperties:{unnamedBackupJob:cfg.job,backupFormat:"tar-gzip-v1",backupVerified:"pending",backupStartedAt,backupUploadStartedAt:uploadStartedAt}})
     });
     if(!init.ok) throw Error("Drive upload initialization failed (HTTP "+init.status+")");
     const location=init.headers.get("location");
@@ -194,9 +195,10 @@ function drive(cfg) {
     progress.update({stage:"Verifying Google Drive archive"},true);
     if(!completed?.id||Number(completed.size)!==size||completed.md5Checksum!==hash.digest("hex"))throw Error("Drive upload verification failed; previous backups retained");
     // Only verified archives can trigger retention, including after a restart.
-    return json(API+"/"+encodeURIComponent(completed.id)+"?fields=id,size,md5Checksum,createdTime,name",{
+    const backupCompletedAt=new Date().toISOString();
+    return json(API+"/"+encodeURIComponent(completed.id)+"?fields=id,size,md5Checksum,createdTime,name,appProperties",{
       method:"PATCH",headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({appProperties:{unnamedBackupJob:cfg.job,backupFormat:"tar-gzip-v1",backupVerified:"yes"}})
+      body:JSON.stringify({appProperties:{unnamedBackupJob:cfg.job,backupFormat:"tar-gzip-v1",backupVerified:"yes",backupStartedAt,backupUploadStartedAt:uploadStartedAt,backupCompletedAt}})
     });
   }
   async function prune(folderId) {
@@ -349,8 +351,9 @@ function createBackupService(env=process.env) {
       state.retained=history.length;
       if(latest && Date.now()<Date.parse(latest.createdTime)+PERIOD) {state.status="Waiting";return;}
       log("Starting "+cfg.job);
+      const backupStartedAt=new Date().toISOString();
       progress.begin("Connecting to SFTP");
-      const uploaded=await streamWorld(cfg,progress,stream=>remote.upload(stream,folderId,progress));
+      const uploaded=await streamWorld(cfg,progress,stream=>remote.upload(stream,folderId,progress,backupStartedAt));
       if(!uploaded?.id||!Number(uploaded.size))throw Error("Missing verified archive metadata");
       const size=Number(uploaded.size);
       state.lastBytes=size;

@@ -5,6 +5,7 @@ process.on("uncaughtExceptionMonitor", (err, origin) => {
 });
 const express = require("express");
 const readline = require("readline");
+const {createHash,timingSafeEqual}=require("node:crypto");
 const { getServerConfigs } = require("./server-config");
 const { createSession } = require("./session");
 const settings = require("./settings.json");
@@ -112,22 +113,67 @@ app.get("/download-world",async(req,res)=>{
 });
 
 app.get("/ping", (req, res) => res.send("pong"));
-app.get("/api/backup", (req, res) => res.set("Cache-Control","no-store").json(backup.status()));
+app.get("/api/backup", (req, res) => res.set("Cache-Control","no-store").json({...backup.status(),manualUploadConfigured:uploadAdmin.enabled}));
+// A separate opt-in credential protects the public dashboard's upload action.
+// No password in URLs, logs, HTML, localStorage or response payloads.
+function createUploadAdmin(raw,now=Date.now){
+  const enabled=typeof raw==="string"&&raw.length>=16&&raw.length<=256;
+  const digest=value=>createHash("sha256").update(value).digest();
+  const expected=enabled?digest(raw):null;
+  let failures=[];
+  return {enabled,authorize(value){
+    if(!enabled)return {ok:false,status:503,message:"Manual upload requires BACKUP_ADMIN_PASSWORD (16–256 characters)."};
+    const time=now();
+    failures=failures.filter(t=>t>time-60000);
+    if(failures.length>=8)return {ok:false,status:429,message:"Too many failed attempts. Try again in one minute."};
+    const correct=typeof value==="string"&&value.length<=256&&timingSafeEqual(digest(value),expected);
+    if(!correct){failures.push(time);return {ok:false,status:401,message:"Incorrect backup admin password."};}
+    return {ok:true};
+  }};
+}
+const uploadAdmin=createUploadAdmin(process.env.BACKUP_ADMIN_PASSWORD);
+if(process.env.BACKUP_ADMIN_PASSWORD&&!uploadAdmin.enabled)console.warn("[Backup] Manual web uploads disabled: BACKUP_ADMIN_PASSWORD must be 16–256 characters");
+app.post("/api/backup/force",(req,res)=>{
+  res.set("Cache-Control","no-store");
+  if(!req.is("application/json"))return res.status(415).json({message:"JSON request required."});
+  const auth=uploadAdmin.authorize(req.body?.password);
+  if(!auth.ok)return res.status(auth.status).json({message:auth.message});
+  const result=backup.forceUpload();
+  return res.status(result.accepted?202:result.code==="cooldown"?429:409).json(result);
+});
+
 app.get("/api/servers", (req, res) => res.json(sessions.map(s => s.status())));
 const escape = value => String(value).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 function overview(req, res) {
   res.send(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>UNNAMED AFK MC Bot</title><style>
-  *{box-sizing:border-box}body{font:15px system-ui,sans-serif;background:#0d1117;color:#e6edf3;margin:0;padding:32px 20px}main{max-width:850px;margin:auto}h1{margin-bottom:5px}p{color:#8b949e}#servers{display:grid;grid-template-columns:repeat(auto-fit,minmax(245px,1fr));gap:14px;margin:26px 0}.card{border:1px solid #30363d;border-radius:12px;background:#161b22;padding:20px}.card h2{font-size:19px;margin:0 0 8px}.status{font-weight:700}.online{color:#3fb950}.offline{color:#f85149}.controls{display:flex;gap:10px;flex-wrap:wrap}a,button{font:inherit;color:#c9d1d9;border:1px solid #30363d;border-radius:8px;background:#21262d;padding:9px 12px;text-decoration:none;cursor:pointer}button:hover,a:hover{background:#30363d}button:disabled{opacity:.45;cursor:default}small{color:#8b949e}.backup-head{display:flex;justify-content:space-between;align-items:center;gap:12px}.backup-meter{width:100%;height:12px;accent-color:#58a6ff}.backup-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:16px 12px;margin:18px 0}.backup-grid small{display:block;margin-bottom:4px}.backup-grid strong{font-size:16px;font-variant-numeric:tabular-nums}.backup-label{display:flex;justify-content:space-between;gap:12px;margin-top:12px}#backup-progress[hidden]{display:none}.download-action{display:inline-flex;align-items:center;gap:8px;background:#238636;color:white;border-color:#2ea043;font-weight:600}.download-action:hover{background:#2ea043}.download-note{margin:8px 0 0;font-size:13px}.download-list{margin-top:16px;border-top:1px solid #30363d;padding-top:14px}.download-list h3{margin:0 0 8px;font-size:16px}.download-row{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:12px 0;border-bottom:1px solid #30363d}.download-row:last-child{border-bottom:0}.download-row strong{overflow-wrap:anywhere}.download-meta{display:block;margin-top:5px;line-height:1.55}.download-timing{display:block;margin-top:4px;color:#c9d1d9;font-size:13px;font-variant-numeric:tabular-nums}.download-timing b{font-weight:600}.download-latest{display:inline-block;margin-left:8px;color:#3fb950;font-size:12px;font-weight:600}.download-actions{flex-shrink:0}@media(max-width:550px){.download-row{align-items:flex-start;flex-direction:column}.download-actions{width:100%}}</style></head><body><main><header><h1>UNNAMED AFK MC Bot</h1><p>Multi-server control panel &middot; <span id="count">Connecting...</span></p></header><div id="servers">${sessions.map(s=>{const d=s.status();return '<section class="card" id="card-'+d.id+'"><h2>'+escape(d.name)+'</h2><p>'+escape(d.host)+':'+d.port+' &middot; '+escape(d.username)+'</p><p class="status offline">Connecting...</p><p class="details"></p><div class="controls"><button data-action="start">Start</button><button data-action="stop">Stop</button><a href="/servers/'+d.id+'/">Dashboard</a><a href="/servers/'+d.id+'/logs">Logs</a></div></section>'}).join("")}</div><section class="card"><div class="backup-head"><h2>World backups</h2><small>${backup.status().enabled?(backup.status().sourceMode==="zip"?"DriveBackupV2 · watching every minute":"Automatic · every 3 hours"):"Automatic backups disabled"}</small></div><p id="backup-status" role="status">Loading backup status...</p><div id="backup-progress" hidden>
+  *{box-sizing:border-box}body{font:15px system-ui,sans-serif;background:#0d1117;color:#e6edf3;margin:0;padding:32px 20px}main{max-width:850px;margin:auto}h1{margin-bottom:5px}p{color:#8b949e}#servers{display:grid;grid-template-columns:repeat(auto-fit,minmax(245px,1fr));gap:14px;margin:26px 0}.card{border:1px solid #30363d;border-radius:12px;background:#161b22;padding:20px}.card h2{font-size:19px;margin:0 0 8px}.status{font-weight:700}.online{color:#3fb950}.offline{color:#f85149}.controls{display:flex;gap:10px;flex-wrap:wrap}a,button{font:inherit;color:#c9d1d9;border:1px solid #30363d;border-radius:8px;background:#21262d;padding:9px 12px;text-decoration:none;cursor:pointer}button:hover,a:hover{background:#30363d}button:disabled{opacity:.45;cursor:default}small{color:#8b949e}.backup-head{display:flex;justify-content:space-between;align-items:center;gap:12px}.backup-meter{width:100%;height:12px;accent-color:#58a6ff}.backup-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:16px 12px;margin:18px 0}.backup-grid small{display:block;margin-bottom:4px}.backup-grid strong{font-size:16px;font-variant-numeric:tabular-nums}.backup-label{display:flex;justify-content:space-between;gap:12px;margin-top:12px}#backup-progress[hidden]{display:none}.download-action{display:inline-flex;align-items:center;gap:8px;background:#238636;color:white;border-color:#2ea043;font-weight:600}.download-action:hover{background:#2ea043}.download-note{margin:8px 0 0;font-size:13px}.force-form{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:14px}.force-form input{font:inherit;color:#e6edf3;background:#0d1117;border:1px solid #30363d;border-radius:8px;padding:9px 12px;min-width:0;flex:1}.force-form button{background:#1f6feb;border-color:#388bfd;color:white;font-weight:600}.force-form button:hover:not(:disabled){background:#388bfd}.force-message{font-size:13px;margin:7px 0 0;overflow-wrap:anywhere}.download-list{margin-top:16px;border-top:1px solid #30363d;padding-top:14px}.download-list h3{margin:0 0 8px;font-size:16px}.download-row{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:12px 0;border-bottom:1px solid #30363d}.download-row:last-child{border-bottom:0}.download-row strong{overflow-wrap:anywhere}.download-meta{display:block;margin-top:5px;line-height:1.55}.download-timing{display:block;margin-top:4px;color:#c9d1d9;font-size:13px;font-variant-numeric:tabular-nums}.download-timing b{font-weight:600}.download-latest{display:inline-block;margin-left:8px;color:#3fb950;font-size:12px;font-weight:600}.download-actions{flex-shrink:0}@media(max-width:550px){.download-row{align-items:flex-start;flex-direction:column}.download-actions{width:100%}}</style></head><body><main><header><h1>UNNAMED AFK MC Bot</h1><p>Multi-server control panel &middot; <span id="count">Connecting...</span></p></header><div id="servers">${sessions.map(s=>{const d=s.status();return '<section class="card" id="card-'+d.id+'"><h2>'+escape(d.name)+'</h2><p>'+escape(d.host)+':'+d.port+' &middot; '+escape(d.username)+'</p><p class="status offline">Connecting...</p><p class="details"></p><div class="controls"><button data-action="start">Start</button><button data-action="stop">Stop</button><a href="/servers/'+d.id+'/">Dashboard</a><a href="/servers/'+d.id+'/logs">Logs</a></div></section>'}).join("")}</div><section class="card"><div class="backup-head"><h2>World backups</h2><small>${backup.status().enabled?(backup.status().sourceMode==="zip"?"DriveBackupV2 · watching every minute":"Automatic · every 3 hours"):"Automatic backups disabled"}</small></div><p id="backup-status" role="status">Loading backup status...</p><div id="backup-progress" hidden>
   <div class="backup-label"><small id="backup-source-label">World processed</small><strong id="backup-source-percent"></strong></div><progress class="backup-meter" id="backup-source-meter" max="100" aria-label="World processing progress"></progress>
   <div class="backup-label"><small>Google Drive upload</small><strong id="backup-upload-percent"></strong></div><progress class="backup-meter" id="backup-upload-meter" max="100" aria-label="Google Drive upload progress"></progress>
   <div class="backup-grid"><div><small id="backup-read-label">World read</small><strong id="backup-read">—</strong></div><div><small id="backup-remaining-label">World remaining</small><strong id="backup-remaining">—</strong></div><div><small>Read speed (avg.)</small><strong id="backup-read-speed">—</strong></div><div><small>Uploaded to Drive</small><strong id="backup-uploaded">—</strong></div><div><small>Upload speed (avg.)</small><strong id="backup-upload-speed">—</strong></div><div><small>Upload remaining</small><strong id="backup-upload-left">—</strong></div><div><small id="backup-eta-label">World ETA (est.)</small><strong id="backup-eta">—</strong></div><div><small>Upload ETA (est.)</small><strong id="backup-upload-eta">—</strong></div><div><small>Elapsed</small><strong id="backup-elapsed">—</strong></div><div><small>Files read</small><strong id="backup-files">—</strong></div></div>
-  <small id="backup-note"></small></div><p id="backup-detail"></p><div class="download-list"><h3>Download backups</h3><p id="download-status" class="download-note" role="status">Loading shared backups...</p><div id="download-list"></div></div></section><small>Each server runs independently. Bot status refreshes every 5 seconds; backup progress every 2 seconds.</small><p id="notice" role="status"></p></main><script>
+  <small id="backup-note"></small></div><p id="backup-detail"></p>${uploadAdmin.enabled?'<form class="force-form" id="force-upload-form"><input type="password" id="force-upload-password" placeholder="Backup admin password" aria-label="Backup admin password" autocomplete="off" maxlength="256" required><button type="submit" id="force-upload-button" disabled>Force Upload Now</button></form><p class="force-message" id="force-upload-message" role="status"></p><p class="force-message" id="force-upload-result" role="status"></p>':'<p class="download-note">Manual upload disabled. Configure BACKUP_ADMIN_PASSWORD to enable.</p>'}<div class="download-list"><h3>Download backups</h3><p id="download-status" class="download-note" role="status">Loading shared backups...</p><div id="download-list"></div></div></section><small>Each server runs independently. Bot status refreshes every 5 seconds; backup progress every 2 seconds.</small><p id="notice" role="status"></p></main><script>
   async function refresh(){try{const response=await fetch('/api/servers');if(!response.ok)throw Error('Status unavailable');const data=await response.json();document.getElementById('count').textContent=data.filter(s=>s.connected).length+' / '+data.length+' connected';for(const s of data){const card=document.getElementById('card-'+s.id);const status=card.querySelector('.status');status.textContent=s.connected?'Connected':s.running?'Disconnected / connecting':'Stopped';status.className='status '+(s.connected?'online':'offline');card.querySelector('.details').textContent='Reconnect attempts: '+s.reconnectAttempts;card.querySelector('[data-action=start]').disabled=s.running;card.querySelector('[data-action=stop]').disabled=!s.running;}}catch(e){document.getElementById('count').textContent='Status unavailable';}}
   document.getElementById('servers').addEventListener('click',async e=>{const action=e.target.dataset.action;if(!action)return;const id=e.target.closest('.card').id.slice(5);try{e.target.disabled=true;const res=await fetch('/servers/'+id+'/'+action,{method:'POST'});const data=await res.json();document.getElementById('notice').textContent=data.msg|| (data.success?'Updated':'Request failed');}catch(err){document.getElementById('notice').textContent=err.message;}finally{await refresh();}});
   const el=id=>document.getElementById(id);
   const fmtBytes=n=>{if(n==null||!Number.isFinite(n))return '—';const units=['B','KiB','MiB','GiB','TiB'];let k=0;while(n>=1024&&k<units.length-1){n/=1024;k++;}return n.toFixed(k?2:0)+' '+units[k];};
   const fmtTime=n=>{if(n==null||!Number.isFinite(n))return '—';n=Math.max(0,Math.round(n));return (n>=3600?Math.floor(n/3600)+'h ':'')+(n>=60?Math.floor(n%3600/60)+'m ':'')+n%60+'s';};
   function setMeter(meter,label,value){if(value==null){el(meter).removeAttribute('value');el(label).textContent='Calculating…';}else{el(meter).value=value;el(label).textContent=value.toFixed(1)+'%';}}
+  let forceSubmitting=false,forceReady=false;
+  const forceForm=el('force-upload-form');
+  function updateForceButton(){if(forceForm)el('force-upload-button').disabled=forceSubmitting||!forceReady;}
+  if(forceForm)forceForm.addEventListener('submit',async e=>{
+    e.preventDefault();
+    if(forceSubmitting||!forceReady)return;
+    forceSubmitting=true;updateForceButton();
+    const input=el('force-upload-password'),password=input.value;
+    input.value='';
+    try{
+      const r=await fetch('/api/backup/force',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password}),cache:'no-store'});
+      const data=await r.json();
+      el('force-upload-message').textContent=data.message||'Request unavailable.';
+      if(r.ok){forceReady=false;el('force-upload-result').textContent='Checking for a completed ZIP…';}
+    }catch(_){el('force-upload-message').textContent='Could not contact the backup service.';}
+    finally{forceSubmitting=false;updateForceButton();void refreshBackup();}
+  });
   let backupRefreshing=false;
   async function refreshBackup(){
     if(backupRefreshing)return;backupRefreshing=true;
@@ -135,6 +181,8 @@ function overview(req, res) {
       const r=await fetch('/api/backup',{cache:'no-store'});if(!r.ok)throw Error('Status unavailable');
       const b=await r.json(),p=b.progress;
       el('backup-status').textContent=b.status;
+      forceReady=Boolean(b.enabled&&b.sourceMode==='zip'&&!b.running&&b.manualUploadConfigured);updateForceButton();
+      if(forceForm&&b.lastManualCheck)el('force-upload-result').textContent=new Date(b.lastManualCheck.at).toLocaleTimeString()+' — '+b.lastManualCheck.status;
       el('backup-detail').textContent='Last: '+(b.lastSuccess?new Date(b.lastSuccess).toLocaleString():'—')+' | Next: '+(b.nextBackup?new Date(b.nextBackup).toLocaleString():'—')+' | Retained: '+(b.retained??'—')+'/'+(b.keep??'—')+' | Last archive: '+fmtBytes(b.lastBytes);
       el('backup-progress').hidden=!p;
       if(p){
@@ -157,7 +205,7 @@ function overview(req, res) {
         el('backup-files').textContent=p.filesTotal==null?p.filesScanned+' found':p.filesDone+' / '+p.filesTotal;
         el('backup-note').textContent=zip?'Streaming a completed local ZIP without recompression. Upload progress counts bytes acknowledged by Google Drive.':p.uploadTotalBytes==null?'Streaming compression: final upload size is unknown until the world has been processed. World ETA is approximate, not the full backup completion time.':'Upload progress reflects bytes acknowledged by Google Drive. A backup is complete only after checksum verification.';
       }
-    }catch(e){el('backup-status').textContent='Status unavailable';el('backup-progress').hidden=true;}finally{backupRefreshing=false;}
+    }catch(e){forceReady=false;updateForceButton();el('backup-status').textContent='Status unavailable';el('backup-progress').hidden=true;}finally{backupRefreshing=false;}
   }
 
   let downloadsRefreshing=false;
@@ -242,13 +290,14 @@ const rl = readline.createInterface({ input: process.stdin, output: process.stdo
 rl.on("line", line => {
   const trimmed = line.trim();
   if (trimmed === "servers") return console.table(sessions.map(s => s.status()));
+  if (trimmed === "backup now") return console.log("[Backup] "+backup.forceUpload().message);
   const match = /^@([^ ]+)\s+(.+)$/.exec(trimmed);
   if (match) {
     const session = sessions.find(s => s.status().id === match[1]);
     if (!session) return console.log("Unknown server: " + match[1]);
     session.handleLine(match[2]);
   } else if (sessions.length === 1) sessions[0].handleLine(trimmed);
-  else console.log("Use @<server-id> <command> or servers.");
+  else console.log("Use @<server-id> <command>, servers or backup now.");
 });
 let shuttingDown = false;
 function shutdown(code = 0) {

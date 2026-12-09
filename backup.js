@@ -417,18 +417,20 @@ async function streamReadyZip(cfg,history,progress,consume) {
 }
 
 function createBackupService(env=process.env) {
-  const state={enabled:false,status:"Disabled",lastSuccess:null,nextBackup:null,retained:null,keep:null,progress:null,lastBytes:null,sourceMode:null};
+  const state={enabled:false,status:"Disabled",lastSuccess:null,nextBackup:null,retained:null,keep:null,progress:null,lastBytes:null,sourceMode:null,lastManualCheck:null};
   let cfg, timer, stopped=false, running=false, retryAt=0;
   const log=msg=>console.log("[Backup] "+msg);
   const progress=createProgress(state,log);
   try { cfg=getConfig(env); }
   catch(err) { state.status="Configuration required";log(err.message); }
-  if(!cfg) return {start(){},stop(){},status:()=>({...state})};
+  if(!cfg) return {start(){},stop(){},forceUpload:()=>({accepted:false,code:"disabled",message:"Backups are disabled or not configured."}),status:()=>({...state,running:false})};
   state.enabled=true;state.keep=cfg.keep;state.sourceMode=cfg.mode;state.status="Waiting";
   const remote=drive(cfg);
-  async function tick() {
-    if(stopped||running||Date.now()<retryAt) return;
+  async function tick(manual=false) {
+    if(stopped||running||(!manual&&Date.now()<retryAt)) return;
     running=true;
+    if(manual){state.lastManualCheck={at:new Date().toISOString(),status:"Checking for a completed ZIP"};log("Manual upload check requested");}
+    state.status=cfg.mode==="zip"?"Checking for completed DriveBackupV2 ZIP":"Checking backup schedule";
     try {
       const folderId=await remote.folder();
       const history=await remote.files(folderId);
@@ -439,7 +441,7 @@ function createBackupService(env=process.env) {
       if(cfg.mode==="zip"){
         state.status="Waiting for completed DriveBackupV2 ZIP";
         uploaded=await streamReadyZip(cfg,history,progress,(stream,startedAt,source)=>remote.upload(stream,folderId,progress,startedAt,source));
-        if(!uploaded)return;
+        if(!uploaded){if(manual)state.lastManualCheck.status="No new eligible completed ZIP found. Already uploaded, unfinished or unavailable archives are skipped.";return;}
       }else{
         if(latest && Date.now()<Date.parse(latest.createdTime)+PERIOD) {state.status="Waiting";return;}
         log("Starting "+cfg.job);
@@ -456,14 +458,26 @@ function createBackupService(env=process.env) {
       state.retained=(await remote.prune(folderId)).length;
       state.status=cfg.mode==="zip"?"Waiting for completed DriveBackupV2 ZIP":"Waiting";progress.clear();
       log("Verified "+size+" bytes; "+state.retained+" backup(s) retained");
+      if(manual)state.lastManualCheck.status="Upload verified successfully.";
     } catch(err) {
       state.status="Failed; retry in 15 minutes";progress.clear();
       retryAt=Date.now()+RETRY;state.nextBackup=new Date(retryAt).toISOString();
       log("Backup failed: "+err.message);
+      if(manual)state.lastManualCheck.status="Upload check failed; automatic retry in 15 minutes. See Altare logs.";
     } finally {
       progress.clear();running=false;
     }
   }
-  return {start(){if(timer||stopped)return;log("Enabled: "+(cfg.mode==="zip"?"watching completed DriveBackupV2 ZIPs every minute":"every 3 hours")+", "+cfg.keep+" copies");timer=setInterval(()=>void tick(),60000);void tick();},stop(){stopped=true;clearInterval(timer);},status:()=>({...state,progress:progressSnapshot(state.progress)})};
+  let lastForcedAt=null;
+  function forceUpload(){
+    if(stopped)return {accepted:false,code:"disabled",message:"Backup service is stopped."};
+    if(cfg.mode!=="zip")return {accepted:false,code:"mode",message:"Manual ZIP upload requires BACKUP_SOURCE_MODE=zip."};
+    if(running)return {accepted:false,code:"busy",message:"A backup check or upload is already running."};
+    if(lastForcedAt!==null&&Date.now()-lastForcedAt<15000)return {accepted:false,code:"cooldown",message:"Please allow 15 seconds between manual checks."};
+    lastForcedAt=Date.now();retryAt=0;state.nextBackup=null;
+    void tick(true);
+    return {accepted:true,code:"accepted",message:"Checking for a new completed ZIP now."};
+  }
+  return {forceUpload,start(){if(timer||stopped)return;log("Enabled: "+(cfg.mode==="zip"?"watching completed DriveBackupV2 ZIPs every minute":"every 3 hours")+", "+cfg.keep+" copies");timer=setInterval(()=>void tick(),60000);void tick();},stop(){stopped=true;clearInterval(timer);},status:()=>({...state,running,progress:progressSnapshot(state.progress),lastManualCheck:state.lastManualCheck?{...state.lastManualCheck}:null})};
 }
 module.exports={createBackupService,getConfig,oldBackups,progressSnapshot,entryHeaders,padTar,drive,completeZipTail};

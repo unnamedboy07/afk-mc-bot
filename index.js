@@ -22,29 +22,69 @@ const informationPages = {
 for (const [url, [title, body]] of Object.entries(informationPages)) {
   app.get(url, (req, res) => res.type("html").send('<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>'+title+' | UNNAMED</title><style>body{font:16px/1.7 system-ui,sans-serif;background:#0d1117;color:#e6edf3;margin:0;padding:40px 20px}main{max-width:760px;margin:auto}a{color:#79c0ff}nav{display:flex;gap:20px;flex-wrap:wrap;margin-top:32px}h1,h2{line-height:1.3}</style><main><h1>'+title+'</h1>'+body+'<nav><a href="/about">Homepage</a><a href="/privacy">Privacy policy</a><a href="/terms">Terms of use</a></nav></main></html>'));
 }
-// Explicit public file link, independent of BACKUP_ENABLED.
-function worldDownloadUrl(raw) {
+// Listing is explicitly opt-in through BACKUP_DOWNLOAD_URL and independent of BACKUP_ENABLED.
+// Never proxy private files through the application's OAuth credentials.
+function parseDownloadLink(raw) {
   if(!raw)return null;
   try {
     const url=new URL(raw.trim());
     if(url.origin!=="https://drive.google.com"||url.username||url.password)return null;
-    const match=/^\/file\/d\/([A-Za-z0-9_-]+)(?:\/(?:view|preview|edit))?\/?$/.exec(url.pathname);
-    const id=match?match[1]:["/open","/uc"].includes(url.pathname)?url.searchParams.get("id"):null;
+    const folder=/^\/drive\/(?:u\/\d+\/)?folders\/([A-Za-z0-9_-]+)\/?$/.exec(url.pathname);
+    const file=/^\/file\/d\/([A-Za-z0-9_-]+)(?:\/(?:view|preview|edit))?\/?$/.exec(url.pathname);
+    const id=folder?folder[1]:file?file[1]:["/open","/uc"].includes(url.pathname)?url.searchParams.get("id"):null;
     if(!id||! /^[A-Za-z0-9_-]+$/.test(id))return null;
-    const target=new URL("https://drive.google.com/uc");
-    target.searchParams.set("export","download");
-    target.searchParams.set("id",id);
-    const key=url.searchParams.get("resourcekey");
-    if(key)target.searchParams.set("resourcekey",key);
-    return target.toString();
+    return {kind:folder?"folder":"file",id,resourceKey:url.searchParams.get("resourcekey")};
   }catch(_){return null;}
 }
-const downloadUrl=worldDownloadUrl(process.env.BACKUP_DOWNLOAD_URL);
-if(process.env.BACKUP_DOWNLOAD_URL&&!downloadUrl)console.warn("[Download] BACKUP_DOWNLOAD_URL must be an HTTPS Google Drive file share link");
-app.get("/download-world",(req,res)=>{
+function fileDownloadUrl(id,resourceKey) {
+  const url=new URL("https://drive.google.com/uc");
+  url.searchParams.set("export","download");url.searchParams.set("id",id);
+  if(resourceKey)url.searchParams.set("resourcekey",resourceKey);
+  return url.toString();
+}
+function publicArchives(files) {
+  const verified=files.filter(f=>/^[A-Za-z0-9_-]+$/.test(f.id||"")&&typeof f.name==="string"&&f.name.endsWith(".tar.gz")&&Number.isSafeInteger(Number(f.size))&&Number(f.size)>0&&Number.isFinite(Date.parse(f.createdTime))&&/^[a-f0-9]{32}$/i.test(f.md5Checksum||""));
+  const visible=verified.filter(f=>Array.isArray(f.permissions)&&f.permissions.some(p=>p.type==="anyone"&&["reader","commenter","writer"].includes(p.role))&&f.copyRequiresWriterPermission!==true&&f.downloadRestrictions?.effectiveDownloadRestrictionWithContext?.restrictedForReaders!==true&&f.capabilities?.canDownload!==false);
+  visible.sort((a,b)=>Date.parse(b.createdTime)-Date.parse(a.createdTime)||b.id.localeCompare(a.id));
+  return {files:visible.map(f=>({name:f.name,size:Number(f.size),createdTime:f.createdTime,url:fileDownloadUrl(f.id,f.resourceKey)})),privateCount:verified.length-visible.length};
+}
+function createDownloadCatalog(env,makeDrive=require("./backup").drive,now=Date.now) {
+  const link=parseDownloadLink(env.BACKUP_DOWNLOAD_URL);
+  const job=env.BACKUP_JOB_ID||"konoha-world";
+  const configured=Boolean(link);
+  const ready=link?.kind==="folder"&&/^[a-zA-Z0-9_-]{1,50}$/.test(job)&&Boolean(env.GOOGLE_CLIENT_ID&&env.GOOGLE_CLIENT_SECRET&&env.GOOGLE_REFRESH_TOKEN);
+  const drive=ready?makeDrive({job,clientId:env.GOOGLE_CLIENT_ID,clientSecret:env.GOOGLE_CLIENT_SECRET,refreshToken:env.GOOGLE_REFRESH_TOKEN}):null;
+  let cached=null,expires=0,inflight=null;
+  async function list() {
+    if(!link)return {configured,mode:"none",files:[],privateCount:0};
+    if(link.kind==="file")return {configured,mode:"file",files:[{name:"World backup",size:null,createdTime:null,url:fileDownloadUrl(link.id,link.resourceKey)}],privateCount:0};
+    if(!drive)throw Error("Google Drive OAuth settings or backup job ID missing/invalid");
+    if(cached&&now()<expires)return cached;
+    if(inflight)return inflight;
+    inflight=(async()=>{
+      const files=await drive.files(link.id,"id,name,createdTime,size,md5Checksum,resourceKey,permissions(type,role),copyRequiresWriterPermission,downloadRestrictions(effectiveDownloadRestrictionWithContext(restrictedForReaders)),capabilities(canDownload)");
+      cached={configured,mode:"folder",...publicArchives(files)};
+      expires=now()+30000;
+      return cached;
+    })();
+    try{return await inflight;}finally{inflight=null;}
+  }
+  return {configured,mode:link?.kind||"none",list};
+}
+const downloads=createDownloadCatalog(process.env);
+if(process.env.BACKUP_DOWNLOAD_URL&&!downloads.configured)console.warn("[Download] BACKUP_DOWNLOAD_URL must be an HTTPS Google Drive folder or file share link");
+app.get("/api/backup/downloads",async(req,res)=>{
   res.set("Cache-Control","no-store");
-  if(!downloadUrl)return res.status(404).type("text").send("World download has not been configured.");
-  return res.redirect(302,downloadUrl);
+  try{return res.json(await downloads.list());}
+  catch(err){console.warn("[Download] Backup listing unavailable: "+err.message);return res.status(503).json({configured:downloads.configured,mode:downloads.mode,files:[],error:"Google Drive listing unavailable. Check OAuth credentials and folder access."});}
+});
+app.get("/download-world",async(req,res)=>{
+  res.set("Cache-Control","no-store");
+  try{
+    const result=await downloads.list();
+    if(!result.files.length)return res.status(404).type("text").send("No publicly downloadable verified world backup is available.");
+    return res.redirect(302,result.files[0].url);
+  }catch(_){return res.status(503).type("text").send("World backup listing is temporarily unavailable.");}
 });
 
 app.get("/ping", (req, res) => res.send("pong"));
@@ -53,11 +93,11 @@ app.get("/api/servers", (req, res) => res.json(sessions.map(s => s.status())));
 const escape = value => String(value).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 function overview(req, res) {
   res.send(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>UNNAMED AFK MC Bot</title><style>
-  *{box-sizing:border-box}body{font:15px system-ui,sans-serif;background:#0d1117;color:#e6edf3;margin:0;padding:32px 20px}main{max-width:850px;margin:auto}h1{margin-bottom:5px}p{color:#8b949e}#servers{display:grid;grid-template-columns:repeat(auto-fit,minmax(245px,1fr));gap:14px;margin:26px 0}.card{border:1px solid #30363d;border-radius:12px;background:#161b22;padding:20px}.card h2{font-size:19px;margin:0 0 8px}.status{font-weight:700}.online{color:#3fb950}.offline{color:#f85149}.controls{display:flex;gap:10px;flex-wrap:wrap}a,button{font:inherit;color:#c9d1d9;border:1px solid #30363d;border-radius:8px;background:#21262d;padding:9px 12px;text-decoration:none;cursor:pointer}button:hover,a:hover{background:#30363d}button:disabled{opacity:.45;cursor:default}small{color:#8b949e}.backup-head{display:flex;justify-content:space-between;align-items:center;gap:12px}.backup-meter{width:100%;height:12px;accent-color:#58a6ff}.backup-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:16px 12px;margin:18px 0}.backup-grid small{display:block;margin-bottom:4px}.backup-grid strong{font-size:16px;font-variant-numeric:tabular-nums}.backup-label{display:flex;justify-content:space-between;gap:12px;margin-top:12px}#backup-progress[hidden]{display:none}.download-action{display:inline-flex;align-items:center;gap:8px;background:#238636;color:white;border-color:#2ea043;font-weight:600}.download-action:hover{background:#2ea043}.download-note{margin:8px 0 0;font-size:13px}</style></head><body><main><header><h1>UNNAMED AFK MC Bot</h1><p>Multi-server control panel &middot; <span id="count">Connecting...</span></p></header><div id="servers">${sessions.map(s=>{const d=s.status();return '<section class="card" id="card-'+d.id+'"><h2>'+escape(d.name)+'</h2><p>'+escape(d.host)+':'+d.port+' &middot; '+escape(d.username)+'</p><p class="status offline">Connecting...</p><p class="details"></p><div class="controls"><button data-action="start">Start</button><button data-action="stop">Stop</button><a href="/servers/'+d.id+'/">Dashboard</a><a href="/servers/'+d.id+'/logs">Logs</a></div></section>'}).join("")}</div><section class="card"><div class="backup-head"><h2>World backups</h2><small>${backup.status().enabled?"Automatic · every 3 hours":"Automatic backups disabled"}</small></div><p id="backup-status" role="status">Loading backup status...</p><div id="backup-progress" hidden>
+  *{box-sizing:border-box}body{font:15px system-ui,sans-serif;background:#0d1117;color:#e6edf3;margin:0;padding:32px 20px}main{max-width:850px;margin:auto}h1{margin-bottom:5px}p{color:#8b949e}#servers{display:grid;grid-template-columns:repeat(auto-fit,minmax(245px,1fr));gap:14px;margin:26px 0}.card{border:1px solid #30363d;border-radius:12px;background:#161b22;padding:20px}.card h2{font-size:19px;margin:0 0 8px}.status{font-weight:700}.online{color:#3fb950}.offline{color:#f85149}.controls{display:flex;gap:10px;flex-wrap:wrap}a,button{font:inherit;color:#c9d1d9;border:1px solid #30363d;border-radius:8px;background:#21262d;padding:9px 12px;text-decoration:none;cursor:pointer}button:hover,a:hover{background:#30363d}button:disabled{opacity:.45;cursor:default}small{color:#8b949e}.backup-head{display:flex;justify-content:space-between;align-items:center;gap:12px}.backup-meter{width:100%;height:12px;accent-color:#58a6ff}.backup-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:16px 12px;margin:18px 0}.backup-grid small{display:block;margin-bottom:4px}.backup-grid strong{font-size:16px;font-variant-numeric:tabular-nums}.backup-label{display:flex;justify-content:space-between;gap:12px;margin-top:12px}#backup-progress[hidden]{display:none}.download-action{display:inline-flex;align-items:center;gap:8px;background:#238636;color:white;border-color:#2ea043;font-weight:600}.download-action:hover{background:#2ea043}.download-note{margin:8px 0 0;font-size:13px}.download-list{margin-top:16px;border-top:1px solid #30363d;padding-top:14px}.download-list h3{margin:0 0 8px;font-size:16px}.download-row{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:12px 0;border-bottom:1px solid #30363d}.download-row:last-child{border-bottom:0}.download-row strong{overflow-wrap:anywhere}.download-meta{display:block;margin-top:5px}.download-latest{display:inline-block;margin-left:8px;color:#3fb950;font-size:12px;font-weight:600}.download-actions{flex-shrink:0}@media(max-width:550px){.download-row{align-items:flex-start;flex-direction:column}.download-actions{width:100%}}</style></head><body><main><header><h1>UNNAMED AFK MC Bot</h1><p>Multi-server control panel &middot; <span id="count">Connecting...</span></p></header><div id="servers">${sessions.map(s=>{const d=s.status();return '<section class="card" id="card-'+d.id+'"><h2>'+escape(d.name)+'</h2><p>'+escape(d.host)+':'+d.port+' &middot; '+escape(d.username)+'</p><p class="status offline">Connecting...</p><p class="details"></p><div class="controls"><button data-action="start">Start</button><button data-action="stop">Stop</button><a href="/servers/'+d.id+'/">Dashboard</a><a href="/servers/'+d.id+'/logs">Logs</a></div></section>'}).join("")}</div><section class="card"><div class="backup-head"><h2>World backups</h2><small>${backup.status().enabled?"Automatic · every 3 hours":"Automatic backups disabled"}</small></div><p id="backup-status" role="status">Loading backup status...</p><div id="backup-progress" hidden>
   <div class="backup-label"><small>World processed</small><strong id="backup-source-percent"></strong></div><progress class="backup-meter" id="backup-source-meter" max="100" aria-label="World processing progress"></progress>
   <div class="backup-label"><small>Google Drive upload</small><strong id="backup-upload-percent"></strong></div><progress class="backup-meter" id="backup-upload-meter" max="100" aria-label="Google Drive upload progress"></progress>
   <div class="backup-grid"><div><small>World read</small><strong id="backup-read">—</strong></div><div><small>World remaining</small><strong id="backup-remaining">—</strong></div><div><small>Read speed (avg.)</small><strong id="backup-read-speed">—</strong></div><div><small>Uploaded to Drive</small><strong id="backup-uploaded">—</strong></div><div><small>Upload speed (avg.)</small><strong id="backup-upload-speed">—</strong></div><div><small>Upload remaining</small><strong id="backup-upload-left">—</strong></div><div><small>World ETA (est.)</small><strong id="backup-eta">—</strong></div><div><small>Upload ETA (est.)</small><strong id="backup-upload-eta">—</strong></div><div><small>Elapsed</small><strong id="backup-elapsed">—</strong></div><div><small>Files read</small><strong id="backup-files">—</strong></div></div>
-  <small id="backup-note"></small></div><p id="backup-detail"></p>${downloadUrl?'<a class="download-action" href="/download-world" target="_blank" rel="noopener noreferrer"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>Download world backup</a><p class="download-note">Download the shared archive from Google Drive.</p>':'<p class="download-note">World download link not configured.</p>'}</section><small>Each server runs independently. Bot status refreshes every 5 seconds; backup progress every 2 seconds.</small><p id="notice" role="status"></p></main><script>
+  <small id="backup-note"></small></div><p id="backup-detail"></p><div class="download-list"><h3>Download backups</h3><p id="download-status" class="download-note" role="status">Loading shared backups...</p><div id="download-list"></div></div></section><small>Each server runs independently. Bot status refreshes every 5 seconds; backup progress every 2 seconds.</small><p id="notice" role="status"></p></main><script>
   async function refresh(){try{const response=await fetch('/api/servers');if(!response.ok)throw Error('Status unavailable');const data=await response.json();document.getElementById('count').textContent=data.filter(s=>s.connected).length+' / '+data.length+' connected';for(const s of data){const card=document.getElementById('card-'+s.id);const status=card.querySelector('.status');status.textContent=s.connected?'Connected':s.running?'Disconnected / connecting':'Stopped';status.className='status '+(s.connected?'online':'offline');card.querySelector('.details').textContent='Reconnect attempts: '+s.reconnectAttempts;card.querySelector('[data-action=start]').disabled=s.running;card.querySelector('[data-action=stop]').disabled=!s.running;}}catch(e){document.getElementById('count').textContent='Status unavailable';}}
   document.getElementById('servers').addEventListener('click',async e=>{const action=e.target.dataset.action;if(!action)return;const id=e.target.closest('.card').id.slice(5);try{e.target.disabled=true;const res=await fetch('/servers/'+id+'/'+action,{method:'POST'});const data=await res.json();document.getElementById('notice').textContent=data.msg|| (data.success?'Updated':'Request failed');}catch(err){document.getElementById('notice').textContent=err.message;}finally{await refresh();}});
   const el=id=>document.getElementById(id);
@@ -90,7 +130,36 @@ function overview(req, res) {
       }
     }catch(e){el('backup-status').textContent='Status unavailable';el('backup-progress').hidden=true;}finally{backupRefreshing=false;}
   }
-  refresh();refreshBackup();setInterval(refresh,5000);setInterval(refreshBackup,2000);
+
+  let downloadsRefreshing=false;
+  async function refreshDownloads(){
+    if(downloadsRefreshing)return;downloadsRefreshing=true;
+    const list=el('download-list'),status=el('download-status');
+    try{
+      const r=await fetch('/api/backup/downloads',{cache:'no-store'});
+      const data=await r.json();
+      if(!r.ok)throw Error(data.error||'Download list unavailable');
+      const rows=[];
+      for(const [index,file] of data.files.entries()){
+        const row=document.createElement('div');row.className='download-row';
+        const info=document.createElement('div');
+        const name=document.createElement('strong');name.textContent=file.name;info.append(name);
+        if(index===0&&data.mode==='folder'){const latest=document.createElement('span');latest.className='download-latest';latest.textContent='Latest';info.append(latest);}
+        const meta=document.createElement('small');meta.className='download-meta';
+        meta.textContent=[file.createdTime?new Date(file.createdTime).toLocaleString():null,file.size==null?null:fmtBytes(file.size)].filter(Boolean).join(' · ');
+        info.append(meta);
+        const action=document.createElement('a');action.className='download-action download-actions';action.textContent='↓ Download world';action.href=file.url;action.target='_blank';action.rel='noopener noreferrer';
+        row.append(info,action);rows.push(row);
+      }
+      list.replaceChildren(...rows);
+      if(!data.configured)status.textContent='World download link not configured.';
+      else if(data.mode==='file')status.textContent='Shared archive on Google Drive.';
+      else status.textContent=data.files.length+' shared verified backup'+(data.files.length===1?'':'s')+' available'+(data.privateCount?'. '+data.privateCount+' backup'+(data.privateCount===1?' requires':'s require')+' public download permission in Drive.':'.');
+      if(!data.files.length&&data.configured&&!data.privateCount)status.textContent='No verified backups available yet.';
+    }catch(err){list.replaceChildren();status.textContent=err.message||'Download list unavailable';}
+    finally{downloadsRefreshing=false;}
+  }
+  refresh();refreshBackup();refreshDownloads();setInterval(refresh,5000);setInterval(refreshBackup,2000);setInterval(refreshDownloads,30000);
   </script></body></html>`);
 }
 app.get("/all", overview);

@@ -56,7 +56,7 @@ function drive(cfg) {
     return access;
   }
   async function request(url,opts={}) {
-    return fetch(url,{...opts,headers:{Authorization:"Bearer "+await token(),...opts.headers},signal:AbortSignal.timeout(120000),redirect:"error"});
+    return fetch(url,{...opts,headers:{Authorization:"Bearer "+await token(),...opts.headers},signal:AbortSignal.timeout(120000),redirect:"manual"});
   }
   async function json(url,opts={}) {
     const r=await request(url,opts);
@@ -83,13 +83,13 @@ function drive(cfg) {
   }
   async function files(id) {
     if(!/^[\w-]+$/.test(id)) throw Error("Invalid Drive folder ID");
-    return list("'"+id+"' in parents and trashed = false and mimeType = '"+MIME+"' and "+tag+" and appProperties has { key='backupFormat' and value='tar-gzip-v1' }");
+    return list("'"+id+"' in parents and trashed = false and mimeType = '"+MIME+"' and "+tag+" and appProperties has { key='backupFormat' and value='tar-gzip-v1' } and appProperties has { key='backupVerified' and value='yes' }");
   }
   async function upload(local,folderId,hash,size) {
     const stamp=new Date().toISOString().replace(/[:.]/g,"-");
     const init=await request(UPLOAD+"?uploadType=resumable&fields=id,size,md5Checksum,createdTime,name",{
       method:"POST",headers:{"Content-Type":"application/json","X-Upload-Content-Type":MIME,"X-Upload-Content-Length":String(size)},
-      body:JSON.stringify({name:cfg.job+"-"+stamp+".tar.gz",mimeType:MIME,parents:[folderId],appProperties:{unnamedBackupJob:cfg.job,backupFormat:"tar-gzip-v1"}})
+      body:JSON.stringify({name:cfg.job+"-"+stamp+".tar.gz",mimeType:MIME,parents:[folderId],appProperties:{unnamedBackupJob:cfg.job,backupFormat:"tar-gzip-v1",backupVerified:"pending"}})
     });
     if(!init.ok) throw Error("Drive upload initialization failed (HTTP "+init.status+")");
     const location=init.headers.get("location");
@@ -128,7 +128,13 @@ function drive(cfg) {
       }
     } finally { await fd.close(); }
     if(!completed?.id || Number(completed.size)!==size || completed.md5Checksum!==hash) throw Error("Drive upload verification failed; previous backups retained");
-    return completed;
+    // Mark an archive verified only after the returned checksum AND size match.
+    // Pending uploads cannot trigger rotation, even after an app restart.
+    const marked=await json(API+"/"+encodeURIComponent(completed.id)+"?fields=id,size,md5Checksum,createdTime,name",{
+      method:"PATCH",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({appProperties:{unnamedBackupJob:cfg.job,backupFormat:"tar-gzip-v1",backupVerified:"yes"}})
+    });
+    return marked;
   }
   async function prune(folderId) {
     const history=await files(folderId);

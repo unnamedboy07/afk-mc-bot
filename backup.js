@@ -99,10 +99,10 @@ function drive(cfg) {
     if(!r.ok) throw Error("Google Drive request failed (HTTP "+r.status+")");
     return r.json();
   }
-  async function list(q) {
+  async function list(q, fields="id,name,createdTime,size,md5Checksum,appProperties") {
     const files=[];let pageToken;
     do {
-      const params=new URLSearchParams({q,fields:"nextPageToken,files(id,name,createdTime,size,md5Checksum,appProperties)",pageSize:"1000",spaces:"drive"});
+      const params=new URLSearchParams({q,fields:"nextPageToken,files("+fields+")",pageSize:"1000",spaces:"drive"});
       if(pageToken) params.set("pageToken",pageToken);
       const data=await json(API+"?"+params);
       files.push(...(data.files||[]));pageToken=data.nextPageToken;
@@ -117,9 +117,9 @@ function drive(cfg) {
     const d=await json(API+"?fields=id",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({name:"UNNAMED Minecraft Backups - "+cfg.job,mimeType:"application/vnd.google-apps.folder",appProperties:{unnamedBackupJob:cfg.job}})});
     return d.id;
   }
-  async function files(id) {
+  async function files(id, fields) {
     if(!/^[\w-]+$/.test(id)) throw Error("Invalid Drive folder ID");
-    return list("'"+id+"' in parents and trashed = false and mimeType = '"+MIME+"' and "+tag+" and appProperties has { key='backupFormat' and value='tar-gzip-v1' } and appProperties has { key='backupVerified' and value='yes' }");
+    return list("'"+id+"' in parents and trashed = false and mimeType = '"+MIME+"' and "+tag+" and appProperties has { key='backupFormat' and value='tar-gzip-v1' } and appProperties has { key='backupVerified' and value='yes' }",fields);
   }
   async function upload(stream,folderId,progress) {
     const stamp=new Date().toISOString().replace(/[:.]/g,"-");

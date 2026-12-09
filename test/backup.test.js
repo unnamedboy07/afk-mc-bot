@@ -76,3 +76,57 @@ test("stream upload uses unknown size for intermediate chunks and exact size for
   assert.equal(result.id,"archive");assert.equal(verified,true);
   assert.ok(updates.some(p=>p.uploadedBytes===size));assert.ok(updates.some(p=>p.uploadTotalBytes===size));
 });
+
+test("ZIP source mode uses a single explicit directory and preserves old world defaults",()=>{
+  assert.equal(getConfig(env).mode,"world");
+  const cfg=getConfig({...env,BACKUP_SOURCE_MODE:"zip",BACKUP_ARCHIVE_DIR:"/backups/world 2"});
+  assert.equal(cfg.mode,"zip");assert.deepEqual(cfg.roots,["/backups/world 2"]);
+  assert.throws(()=>getConfig({...env,BACKUP_SOURCE_MODE:"zip"}));
+  assert.throws(()=>getConfig({...env,BACKUP_SOURCE_MODE:"zip",BACKUP_ARCHIVE_DIR:"/"}));
+});
+test("ZIP completion guard rejects missing, partial and invalid end records",()=>{
+  const {completeZipTail}=require("../backup");
+  const tail=Buffer.alloc(122);
+  const i=100;
+  tail.writeUInt32LE(0x06054b50,i);
+  tail.writeUInt16LE(1,i+8);tail.writeUInt16LE(1,i+10);
+  tail.writeUInt32LE(60,i+12);tail.writeUInt32LE(40,i+16);
+  assert.equal(completeZipTail(tail,122),true);
+  assert.equal(completeZipTail(tail.subarray(0,121),121),false);
+  assert.equal(completeZipTail(tail,123),false);
+  tail.writeUInt32LE(0xffffffff,i+16);
+  assert.equal(completeZipTail(tail,122),false);
+});
+test("ZIP upload uses known byte length, preserves archive bytes and records source identity",async t=>{
+  const chunk=8*1024*1024, data=Buffer.alloc(chunk+17,0x62);
+  const hash=createHash("md5").update(data).digest("hex"),ranges=[];
+  const source={name:"Backup-world-2026-12-9--22-37.zip",size:data.length,key:"a".repeat(64),modifiedAt:"2026-12-09T17:09:00Z"};
+  const meta={id:"zipfile",size:String(data.length),md5Checksum:hash};
+  const session="https://www.googleapis.com/upload/zip-session";
+  let verified=false;
+  t.mock.method(globalThis,"fetch",async(url,opts)=>{
+    if(url==="https://oauth2.googleapis.com/token")return Response.json({access_token:"fake",expires_in:3600});
+    if(url.includes("uploadType=resumable")){
+      assert.equal(opts.headers["X-Upload-Content-Type"],"application/zip");
+      assert.equal(opts.headers["X-Upload-Content-Length"],String(data.length));
+      const body=JSON.parse(opts.body);
+      assert.equal(body.mimeType,"application/zip");assert.ok(body.name.endsWith(".zip"));
+      assert.equal(body.appProperties.sourceArchiveKey,source.key);
+      return new Response(null,{status:200,headers:{location:session}});
+    }
+    if(url===session){
+      ranges.push(opts.headers["Content-Range"]);
+      if(ranges.length===1){assert.deepEqual(opts.body,data.subarray(0,chunk));return new Response(null,{status:308,headers:{range:"bytes=0-"+(chunk-1)}});}
+      assert.deepEqual(opts.body,data.subarray(chunk));return Response.json(meta);
+    }
+    if(opts.method==="PATCH"){
+      const props=JSON.parse(opts.body).appProperties;
+      assert.equal(props.backupFormat,"zip-v1");assert.equal(props.backupVerified,"yes");
+      assert.equal(props.sourceArchiveKey,source.key);verified=true;return Response.json(meta);
+    }
+    throw Error("Unexpected mocked URL");
+  });
+  async function* stream(){yield data;}
+  await drive(getConfig(env)).upload(stream(),"folder",{update(){}},new Date().toISOString(),source);
+  assert.deepEqual(ranges,["bytes 0-"+(chunk-1)+"/"+data.length,"bytes "+chunk+"-"+(data.length-1)+"/"+data.length]);assert.equal(verified,true);
+});

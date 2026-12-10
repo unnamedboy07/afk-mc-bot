@@ -11,7 +11,7 @@ function merge(base, patch) {
   return result;
 }
 
-function getServerConfigs(settings) {
+function getServerConfigs(settings, env = process.env) {
   const { servers, ...defaults } = settings;
   if (servers !== undefined && !Array.isArray(servers)) throw new Error("servers must be an array");
   const entries = servers === undefined ? [{ id: "default" }] : servers;
@@ -30,6 +30,13 @@ function getServerConfigs(settings) {
     config.server = { ...config.server, ip: config.server.ip.trim(), port: Number(config.server.port ?? 25565) };
     if (!Number.isInteger(config.server.port) || config.server.port < 1 || config.server.port > 65535) throw new Error("Invalid port: " + id);
     if (typeof config["bot-account"]?.username !== "string" || !config["bot-account"].username.trim()) throw new Error("Missing username: " + id);
+    // AstraLogin credentials belong in private deployment variables, not settings.json.
+    // Only the SMP session uses this variable; the other server stays unchanged.
+    if (id === "server1" && config.server.ip.toLowerCase() === "smp.konohasmp.qd.je" && env.SMP_BOT_PASSWORD) {
+      const password = env.SMP_BOT_PASSWORD;
+      if (typeof password !== "string" || /\s/.test(password)) throw Error("SMP_BOT_PASSWORD must not contain whitespace");
+      config.utils = { ...config.utils, "auto-auth": { ...config.utils?.["auto-auth"], enabled: true, password } };
+    }
     if (config.utils?.["auto-auth"]?.enabled && !config.utils["auto-auth"].password) throw new Error("Missing auto-auth password: " + id);
     const target = JSON.stringify([config.server.ip.toLowerCase(), config.server.port, config["bot-account"].username.toLowerCase()]);
     if (targets.has(target)) throw new Error("Duplicate server/account combination: " + id);

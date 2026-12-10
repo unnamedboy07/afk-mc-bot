@@ -222,7 +222,16 @@ function drive(cfg) {
     }
     return files(folderId);
   }
-  return {folder,files,upload,prune};
+  async function directStatus(){
+    const matches=await list("trashed = false and "+tag+" and appProperties has { key='directStatus' and value='v1' }","id,appProperties");
+    if(matches.length>1)throw Error("Multiple direct upload status files found.");
+    return matches[0]||null;
+  }
+  async function requestDirectUpload(id,stamp){
+    if(!/^[\w-]+$/.test(id)||!/^\d{13}-[a-f0-9]{16}$/.test(stamp))throw Error("Invalid direct upload request");
+    return json(API+"/"+encodeURIComponent(id)+"?fields=id,appProperties",{method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify({appProperties:{manualRequest:stamp}})});
+  }
+  return {folder,files,upload,prune,directStatus,requestDirectUpload};
 }
 // Minimal POSIX ustar/PAX archive encoding: no temporary files or extra dependencies.
 function tarHeader(name,size,mtime,type) {

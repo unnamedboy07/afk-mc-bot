@@ -120,11 +120,38 @@ function drive(cfg) {
     const d=await json(API+"?fields=id",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({name:"UNNAMED Minecraft Backups - "+cfg.job,mimeType:"application/vnd.google-apps.folder",appProperties:{unnamedBackupJob:cfg.job}})});
     return d.id;
   }
+  // Full server archives contain secrets. Never reuse the public world folder.
+  async function assertPrivate(id) {
+    if(!/^[\w-]+$/.test(id))throw Error("Invalid Drive file ID");
+    const meta=await json(API+"/"+encodeURIComponent(id)+"?fields=id,ownedByMe,trashed,driveId");
+    if(meta.ownedByMe!==true||meta.trashed||meta.driveId)throw Error("Private backup must be owned by the authorized account in My Drive");
+    let pageToken,owners=0;
+    do {
+      const params=new URLSearchParams({fields:"nextPageToken,permissions(id,type,role,deleted)",pageSize:"100"});
+      if(pageToken)params.set("pageToken",pageToken);
+      const data=await json(API+"/"+encodeURIComponent(id)+"/permissions?"+params);
+      for(const p of data.permissions||[]){
+        if(p.deleted)continue;
+        if(p.type!=="user"||p.role!=="owner")throw Error("Full backup destination is shared; remove all non-owner permissions");
+        owners++;
+      }
+      pageToken=data.nextPageToken;
+    }while(pageToken);
+    if(owners!==1)throw Error("Unable to verify owner-only Drive permissions");
+  }
+  async function privateFolder() {
+    const matches=await list("trashed = false and mimeType = 'application/vnd.google-apps.folder' and "+tag+" and appProperties has { key='fullServerPrivate' and value='v1' }");
+    if(matches.length>1)throw Error("Multiple private full-backup folders found");
+    const id=matches.length?matches[0].id:(await json(API+"?fields=id",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({name:"UNNAMED Private Full Server Backups - "+cfg.job,mimeType:"application/vnd.google-apps.folder",parents:["root"],appProperties:{unnamedBackupJob:cfg.job,fullServerPrivate:"v1"}})})).id;
+    await assertPrivate(id);
+    return id;
+  }
   async function files(id, fields) {
     if(!/^[\w-]+$/.test(id)) throw Error("Invalid Drive folder ID");
     return list("'"+id+"' in parents and trashed = false and ((mimeType = '"+MIME+"' and appProperties has { key='backupFormat' and value='tar-gzip-v1' }) or (mimeType = '"+ZIP_MIME+"' and appProperties has { key='backupFormat' and value='zip-v1' })) and "+tag+" and appProperties has { key='backupVerified' and value='yes' }",fields);
   }
   async function upload(stream,folderId,progress,backupStartedAt=new Date().toISOString(),source=null) {
+    if(cfg.privateFull)await assertPrivate(folderId);
     const mime=source?ZIP_MIME:MIME;
     const format=source?"zip-v1":"tar-gzip-v1";
     const sourceProps=source?{sourceArchiveKey:source.key,sourceArchiveName:source.name,sourceArchiveModifiedAt:source.modifiedAt}:{};
@@ -204,6 +231,7 @@ function drive(cfg) {
     progress.update({stage:"Verifying Google Drive archive"},true);
     if(!completed?.id||Number(completed.size)!==size||completed.md5Checksum!==hash.digest("hex"))throw Error("Drive upload verification failed; previous backups retained");
     // Only verified archives can trigger retention, including after a restart.
+    if(cfg.privateFull){await assertPrivate(folderId);await assertPrivate(completed.id);}
     const backupCompletedAt=new Date().toISOString();
     return json(API+"/"+encodeURIComponent(completed.id)+"?fields=id,size,md5Checksum,createdTime,name,appProperties",{
       method:"PATCH",headers:{"Content-Type":"application/json"},
@@ -231,7 +259,7 @@ function drive(cfg) {
     if(!/^[\w-]+$/.test(id)||!/^\d{13}-[a-f0-9]{16}$/.test(stamp))throw Error("Invalid direct upload request");
     return json(API+"/"+encodeURIComponent(id)+"?fields=id,appProperties",{method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify({appProperties:{manualRequest:stamp}})});
   }
-  return {folder,files,upload,prune,directStatus,requestDirectUpload};
+  return {folder,files,upload,prune,directStatus,requestDirectUpload,privateFolder,assertPrivate};
 }
 // Minimal POSIX ustar/PAX archive encoding: no temporary files or extra dependencies.
 function tarHeader(name,size,mtime,type) {
@@ -283,7 +311,9 @@ async function streamWorld(cfg,progress,consume) {
     const sftp=await new Promise((resolve,reject)=>conn.sftp((err,s)=>err?reject(err):resolve(s)));
     const call=(method,...args)=>new Promise((resolve,reject)=>sftp[method](...args,(err,result)=>err?reject(err):resolve(result)));
     const plan=[];let total=0,files=0;
-    progress.update({stage:"Scanning world files"},true);
+    const full=cfg.privateFull===true;
+    const excluded=(remote,name)=>name==="."||name===".."||name==="session.lock"||(full&&remote==="/"&&name==="backups");
+    progress.update({stage:full?"Scanning full server files":"Scanning world files"},true);
     async function scan(remote,relative) {
       if(connectionError)throw connectionError;
       const info=await call("lstat",remote);
@@ -291,19 +321,19 @@ async function streamWorld(cfg,progress,consume) {
         plan.push({remote,relative,dir:true,mtime:info.mtime});
         for(const item of await call("readdir",remote)) {
           const name=item.filename;
-          if(name==="."||name===".."||name==="session.lock")continue;
+          if(excluded(remote,name))continue;
           if(!name||name.includes("/")||name.includes("\\")||name.includes("\0"))throw Error("Unsafe remote file name");
           await scan(path.posix.join(remote,name),relative+"/"+name);
         }
       } else if(info.isFile()) {
         if(!Number.isSafeInteger(info.size)||info.size<0)throw Error("Invalid remote file size");
-        plan.push({remote,relative,dir:false,size:info.size});
+        plan.push({remote,relative,dir:false,size:info.size,mtime:info.mtime});
         total+=info.size;progress.update({filesScanned:++files});
       } else throw Error("Unsupported source entry (symlink or special file): "+path.posix.basename(remote));
     }
-    for(const root of cfg.roots)await scan(root,"./"+path.posix.basename(root));
+    for(const root of cfg.roots)await scan(root,full?"./server":"./"+path.posix.basename(root));
     if(!files)throw Error("No source files found");
-    progress.update({stage:"Streaming world to Google Drive",sourceTotalBytes:total,filesTotal:files,transferStartedAt:Date.now()},true);
+    progress.update({stage:full?"Archiving full server to Google Drive":"Streaming world to Google Drive",sourceTotalBytes:total,filesTotal:files,transferStartedAt:Date.now()},true);
     async function* archive() {
       let bytes=0,count=0,index=0;
       for(const item of plan) {
@@ -316,6 +346,7 @@ async function streamWorld(cfg,progress,consume) {
           yield* entryHeaders(item.relative+"/",0,mtime,"5",index);continue;
         }
         if(!info.isFile()||!Number.isSafeInteger(info.size)||info.size<0)throw Error("Source file changed type or size is invalid");
+        if(full&&(info.size!==item.size||info.mtime!==item.mtime))throw Error("Source changed since scan; stop server and retry");
         total+=info.size-item.size;progress.update({sourceTotalBytes:total});
         yield* entryHeaders(item.relative,info.size,mtime,"0",index);
         let read=0;
@@ -330,6 +361,18 @@ async function streamWorld(cfg,progress,consume) {
         bytes+=read;count++;
         progress.update({sourceBytes:bytes,filesDone:count});
         yield padTar(read);
+      }
+      if(full){
+        progress.update({stage:"Checking stopped-server snapshot"},true);
+        for(const item of plan){
+          const info=await call("lstat",item.remote);
+          if(info.mtime!==item.mtime||(item.dir?!info.isDirectory():!info.isFile()||info.size!==item.size))throw Error("Source changed during snapshot; stop server and retry");
+          if(item.dir){
+            const expected=plan.filter(p=>p.remote!==item.remote&&path.posix.dirname(p.remote)===item.remote).map(p=>path.posix.basename(p.remote)).sort();
+            const actual=(await call("readdir",item.remote)).map(p=>p.filename).filter(n=>!excluded(item.remote,n)).sort();
+            if(JSON.stringify(expected)!==JSON.stringify(actual))throw Error("Source directory contents changed; stop server and retry");
+          }
+        }
       }
       yield Buffer.alloc(1024);
       progress.update({sourceBytes:bytes,filesDone:count},true);
@@ -489,4 +532,4 @@ function createBackupService(env=process.env) {
   }
   return {forceUpload,start(){if(timer||stopped)return;log("Enabled: "+(cfg.mode==="zip"?"watching completed DriveBackupV2 ZIPs every minute":"every 3 hours")+", "+cfg.keep+" copies");timer=setInterval(()=>void tick(),60000);void tick();},stop(){stopped=true;clearInterval(timer);},status:()=>({...state,running,progress:progressSnapshot(state.progress),lastManualCheck:state.lastManualCheck?{...state.lastManualCheck}:null})};
 }
-module.exports={createBackupService,getConfig,oldBackups,progressSnapshot,entryHeaders,padTar,drive,completeZipTail};
+module.exports={createBackupService,getConfig,oldBackups,progressSnapshot,entryHeaders,padTar,drive,completeZipTail,streamWorld,createProgress};

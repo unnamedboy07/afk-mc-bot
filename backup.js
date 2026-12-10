@@ -331,6 +331,9 @@ async function streamWorld(cfg,progress,consume) {
         total+=info.size;progress.update({filesScanned:++files});
       } else throw Error("Unsupported source entry (symlink or special file): "+path.posix.basename(remote));
     }
+    if(full){
+      if(!(await call("lstat","/server.properties")).isFile()||!(await call("lstat","/plugins")).isDirectory())throw Error("SFTP root is not a Minecraft server directory");
+    }
     for(const root of cfg.roots)await scan(root,full?"./server":"./"+path.posix.basename(root));
     if(!files)throw Error("No source files found");
     progress.update({stage:full?"Archiving full server to Google Drive":"Streaming world to Google Drive",sourceTotalBytes:total,filesTotal:files,transferStartedAt:Date.now()},true);
@@ -364,11 +367,18 @@ async function streamWorld(cfg,progress,consume) {
       }
       if(full){
         progress.update({stage:"Checking stopped-server snapshot"},true);
+        const children=new Map();
+        for(const item of plan){
+          if(item.remote==="/")continue;
+          const parent=path.posix.dirname(item.remote);
+          if(!children.has(parent))children.set(parent,[]);
+          children.get(parent).push(path.posix.basename(item.remote));
+        }
         for(const item of plan){
           const info=await call("lstat",item.remote);
           if(info.mtime!==item.mtime||(item.dir?!info.isDirectory():!info.isFile()||info.size!==item.size))throw Error("Source changed during snapshot; stop server and retry");
           if(item.dir){
-            const expected=plan.filter(p=>p.remote!==item.remote&&path.posix.dirname(p.remote)===item.remote).map(p=>path.posix.basename(p.remote)).sort();
+            const expected=(children.get(item.remote)||[]).sort();
             const actual=(await call("readdir",item.remote)).map(p=>p.filename).filter(n=>!excluded(item.remote,n)).sort();
             if(JSON.stringify(expected)!==JSON.stringify(actual))throw Error("Source directory contents changed; stop server and retry");
           }

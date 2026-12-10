@@ -173,6 +173,51 @@
       "chat": {
         "respond": false
       }
+    },
+    {
+      "id": "server3",
+      "name": "Duels",
+      "server": {
+        "ip": "duels.konohasmp.qd.je",
+        "port": 25565,
+        "physics-enabled": false
+      },
+      "position": {
+        "enabled": false
+      },
+      "movement": {
+        "enabled": true,
+        "circle-walk": {
+          "enabled": false
+        },
+        "random-jump": {
+          "enabled": false
+        },
+        "look-around": {
+          "enabled": true,
+          "interval": 5000
+        }
+      },
+      "utils": {
+        "anti-afk": {
+          "enabled": false
+        },
+        "chat-messages": {
+          "enabled": false
+        },
+        "auto-auth": {
+          "enabled": false
+        }
+      },
+      "modules": {
+        "avoidMobs": false,
+        "combat": false,
+        "beds": false,
+        "chat": false
+      },
+      "chat": {
+        "respond": false
+      }
     }
   ]
 }

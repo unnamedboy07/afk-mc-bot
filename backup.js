@@ -259,7 +259,19 @@ function drive(cfg) {
     if(!/^[\w-]+$/.test(id)||!/^\d{13}-[a-f0-9]{16}$/.test(stamp))throw Error("Invalid direct upload request");
     return json(API+"/"+encodeURIComponent(id)+"?fields=id,appProperties",{method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify({appProperties:{manualRequest:stamp}})});
   }
-  return {folder,files,upload,prune,directStatus,requestDirectUpload,privateFolder,assertPrivate};
+  async function fullDirectStatus(){
+    const matches=await list("trashed = false and "+tag+" and appProperties has { key='fullDirectStatus' and value='v1' }","id,appProperties");
+    if(matches.length>1)throw Error("Multiple full backup status markers found");
+    if(!matches.length)return null;
+    await assertPrivate(matches[0].id);
+    return matches[0];
+  }
+  async function requestFullDirect(id,stamp){
+    if(!/^[\w-]+$/.test(id)||!/^\d{13}-[a-f0-9]{16}$/.test(stamp))throw Error("Invalid full backup request");
+    await assertPrivate(id);
+    return json(API+"/"+encodeURIComponent(id)+"?fields=id,appProperties",{method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify({appProperties:{request:stamp}})});
+  }
+  return {folder,files,upload,prune,directStatus,requestDirectUpload,privateFolder,assertPrivate,fullDirectStatus,requestFullDirect};
 }
 // Minimal POSIX ustar/PAX archive encoding: no temporary files or extra dependencies.
 function tarHeader(name,size,mtime,type) {

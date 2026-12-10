@@ -5,12 +5,15 @@ const {createFullBackup}=require("../full-backup");
 const {drive}=require("../backup");
 const env={FULL_BACKUP_ENABLED:"true",FULL_BACKUP_TOKEN:"a".repeat(64),BACKUP_ENABLED:"false",BACKUP_SOURCE_MODE:"direct",BACKUP_JOB_ID:"konoha-smp",GOOGLE_CLIENT_ID:"test",GOOGLE_CLIENT_SECRET:"test",GOOGLE_REFRESH_TOKEN:"test"};
 test("direct full backup requires owner token, confirmation, fresh plugin and single flight",async()=>{
-  let now=1800000000000,marker={id:"private",appProperties:{updatedAt:String(now),result:"",phase:"WAITING"}},requests=0;
+  let now=1800000000000,marker={id:"private",appProperties:{updatedAt:String(now),result:"",phase:"WAITING",fullMode:"root-archive-v1"}},requests=0;
   const service=createFullBackup(env,{now:()=>now,drive:cfg=>{assert.equal(cfg.job,"full-konoha-smp");return {fullDirectStatus:async()=>marker,requestFullDirect:async(id,stamp)=>{assert.equal(id,"private");requests++;marker.appProperties.request=stamp}}}});
   assert.equal(service.configured,true);
   assert.equal(service.authorized("Bearer wrong"),false);
   assert.equal(service.authorized("Bearer "+env.FULL_BACKUP_TOKEN),true);
   assert.equal((await service.start(false)).accepted,false);
+  delete marker.appProperties.fullMode;
+  assert.equal((await service.start(true)).accepted,false);
+  marker.appProperties.fullMode="root-archive-v1";
   assert.equal((await service.start(true)).accepted,true);
   assert.equal((await service.start(true)).accepted,false);
   assert.equal(requests,1);

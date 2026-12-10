@@ -1,5 +1,18 @@
 "use strict";
 console.log("[Startup] Node " + process.version);
+// Temporary protocol dependency diagnostic; does not block bot startup.
+require("node:child_process").execFile(
+  "npm",
+  ["list", "mineflayer", "minecraft-protocol", "minecraft-data", "protodef"],
+  { cwd: __dirname, timeout: 15000, maxBuffer: 256 * 1024 },
+  (err, stdout, stderr) => {
+    console.log("[DependencyCheck] Installed Minecraft protocol dependencies:");
+    if (stdout.trim()) console.log(stdout.trim());
+    if (err) console.warn("[DependencyCheck] npm list exited with code " + (err.code ?? "unknown"));
+    if (stderr.trim()) console.warn(stderr.trim());
+    console.log("[DependencyCheck] Finished.");
+  }
+);
 process.on("uncaughtExceptionMonitor", (err, origin) => {
   console.error("[Fatal " + origin + "]", err.stack || err);
 });

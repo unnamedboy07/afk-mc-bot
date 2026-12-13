@@ -1939,7 +1939,7 @@ function sendDiscordWebhook(content, color = 0x0099ff) {
 }
 
 return {
-  router: app, start, stop, handleLine,
+  router: app, start, stop, handleLine, getLogs,
   status: () => ({ id, name: config.name, host: config.server.ip, port: config.server.port,
     username: config["bot-account"].username, running: botRunning, connected: botState.connected,
     reconnectAttempts: botState.reconnectAttempts })

@@ -90,7 +90,8 @@
       "server": {
         "ip": "smp.konohasmp.qd.je",
         "port": 25565,
-        "physics-enabled": false
+        "physics-enabled": false,
+        "version": "1.21.11"
       },
       "position": {
         "enabled": false

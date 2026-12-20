@@ -264,6 +264,52 @@
       "chat": {
         "respond": false
       }
+    },
+    {
+      "id": "server5",
+      "name": "Shadow Peaks",
+      "server": {
+        "ip": "shadowpeaks338.mcsh.gg",
+        "port": 25565,
+        "physics-enabled": false,
+        "version": "1.21.11"
+      },
+      "position": {
+        "enabled": false
+      },
+      "movement": {
+        "enabled": true,
+        "circle-walk": {
+          "enabled": false
+        },
+        "random-jump": {
+          "enabled": false
+        },
+        "look-around": {
+          "enabled": true,
+          "interval": 5000
+        }
+      },
+      "utils": {
+        "anti-afk": {
+          "enabled": false
+        },
+        "chat-messages": {
+          "enabled": false
+        },
+        "auto-auth": {
+          "enabled": false
+        }
+      },
+      "modules": {
+        "avoidMobs": false,
+        "combat": false,
+        "beds": false,
+        "chat": false
+      },
+      "chat": {
+        "respond": false
+      }
     }
   ]
 }

@@ -4,13 +4,14 @@ const assert=require("node:assert/strict");
 const {getPrivateBotConfig,getServerConfigs}=require("../server-config");
 const {privateGate,mountPrivatePanel}=require("../private-panel");
 const settings=require("../settings.json");
-const token="a".repeat(32);
+const token="T3sT!9";
 const host="owner-only.example.invalid";
 const env={PRIVATE_BOT_HOST:host,PRIVATE_BOT_TOKEN:token};
 test("private configuration is opt-in, fails closed, and cannot alter public settings",()=>{
   const previous=JSON.stringify(settings);
   assert.equal(getPrivateBotConfig(settings,{}),null);
   assert.throws(()=>getPrivateBotConfig(settings,{PRIVATE_BOT_HOST:host}),/TOKEN/);
+  assert.throws(()=>getPrivateBotConfig(settings,{...env,PRIVATE_BOT_TOKEN:"12345"}),/TOKEN/);
   const p=getPrivateBotConfig(settings,env);
   assert.equal(p.config.server.ip,host);
   assert.equal(p.config["bot-account"].username,"unnamed");
@@ -22,11 +23,11 @@ test("private configuration is opt-in, fails closed, and cannot alter public set
   assert.ok(!JSON.stringify(getServerConfigs(settings,env)).includes(host));
   assert.equal(JSON.stringify(settings),previous);
 });
-function gate(auth, tokenOverride=token, method="GET", headers={}) {
+function gate(auth, tokenOverride=token, method="GET", headers={}, middleware=privateGate(tokenOverride)) {
   let next=false; const out={headers:{},statusCode:200,body:""};
   const req={method,get(name){return ({authorization:auth,host:"panel.example",...headers})[name.toLowerCase()];}};
   const res={set(k,v){out.headers[k]=v;return this;},status(n){out.statusCode=n;return this;},type(){return this;},send(v){out.body=v;return this;},sendStatus(n){out.statusCode=n;return this;}};
-  privateGate(tokenOverride)(req,res,()=>next=true);
+  middleware(req,res,()=>next=true);
   return {...out,next};
 }
 const valid="Basic "+Buffer.from("admin:"+token).toString("base64");
@@ -64,4 +65,16 @@ test("AI sees only public sessions and redacts private host even from pasted que
   assert.ok(!JSON.stringify(payload).toLowerCase().includes(host));
   assert.ok(!JSON.stringify(payload).includes(token));
   assert.equal(result.answer,"[REDACTED]");
+});
+
+test("five incorrect attempts trigger a shared temporary lockout",()=>{
+  let now=1000;
+  const middleware=privateGate(token,()=>now);
+  for(let i=0;i<10;i++) assert.equal(gate(undefined,token,"GET",{},middleware).statusCode,401);
+  const wrong="Basic "+Buffer.from("admin:wrong").toString("base64");
+  for(let i=0;i<5;i++) assert.equal(gate(wrong,token,"GET",{},middleware).statusCode,401);
+  assert.equal(gate(wrong,token,"GET",{},middleware).statusCode,429);
+  assert.equal(gate(valid,token,"GET",{},middleware).statusCode,429);
+  now+=300001;
+  assert.equal(gate(valid,token,"GET",{},middleware).next,true);
 });

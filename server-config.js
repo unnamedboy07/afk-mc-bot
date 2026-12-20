@@ -50,8 +50,8 @@ function getServerConfigs(settings, env = process.env) {
 // Only deployment environment variables enable the private bot. Never commit its hostname.
 function getPrivateBotConfig(settings, env = process.env) {
   if (!env.PRIVATE_BOT_HOST?.trim()) return null;
-  if (typeof env.PRIVATE_BOT_TOKEN !== "string" || !/^[!-~]{32,256}$/.test(env.PRIVATE_BOT_TOKEN)) {
-    throw new Error("Private bot requires a strong PRIVATE_BOT_TOKEN (32+ printable non-space characters)");
+  if (typeof env.PRIVATE_BOT_TOKEN !== "string" || !/^[!-~]{6,256}$/.test(env.PRIVATE_BOT_TOKEN)) {
+    throw new Error("Private bot requires a strong PRIVATE_BOT_TOKEN (6+ printable non-space characters)");
   }
   const host = env.PRIVATE_BOT_HOST.trim();
   if (!/^[a-zA-Z0-9.-]+$/.test(host)) throw new Error("Invalid private bot hostname");

@@ -38,6 +38,8 @@ try {
 }
 const allSessions = privateSession ? [...sessions, privateSession] : sessions;
 const app = express();
+const { mountMuseumStudio } = require("./museum-relay");
+if (mountMuseumStudio(app)) console.log("[Museum] Private Studio enabled.");
 app.use(express.json());
 mountPrivatePanel(app, privateSession, process.env.PRIVATE_BOT_TOKEN);
 const {createAI,mountAI}=require("./ai");

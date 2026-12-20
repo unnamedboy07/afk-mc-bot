@@ -47,4 +47,30 @@ function getServerConfigs(settings, env = process.env) {
   return result;
 }
 
-module.exports = { getServerConfigs };
+// Only deployment environment variables enable the private bot. Never commit its hostname.
+function getPrivateBotConfig(settings, env = process.env) {
+  if (!env.PRIVATE_BOT_HOST?.trim()) return null;
+  if (typeof env.PRIVATE_BOT_TOKEN !== "string" || !/^[!-~]{32,256}$/.test(env.PRIVATE_BOT_TOKEN)) {
+    throw new Error("Private bot requires a strong PRIVATE_BOT_TOKEN (32+ printable non-space characters)");
+  }
+  const host = env.PRIVATE_BOT_HOST.trim();
+  if (!/^[a-zA-Z0-9.-]+$/.test(host)) throw new Error("Invalid private bot hostname");
+  const { servers, ...defaults } = settings;
+  return getServerConfigs({...defaults, servers: [{
+    id: "private-bot",
+    name: "Private bot",
+    server: {ip: host, port: env.PRIVATE_BOT_PORT || 25565,
+      version: env.PRIVATE_BOT_VERSION ?? "1.21.11", "physics-enabled": false, "try-creative": false},
+    "bot-account": {username: "unnamed", type: "offline", password: ""},
+    position: {enabled: false},
+    utils: {"auto-auth": {enabled: false, password: ""}, "anti-afk": {enabled: false},
+      "chat-messages": {enabled: false}, "auto-reconnect": true},
+    movement: {enabled:true, "circle-walk":{enabled:false}, "random-jump":{enabled:false},
+      "look-around":{enabled:true,interval:5000}},
+    modules: {avoidMobs:false, combat:false, beds:false, chat:false},
+    discord: {enabled:false},
+    chat: {respond:false}
+  }]}, {})[0];
+}
+
+module.exports = { getServerConfigs, getPrivateBotConfig };

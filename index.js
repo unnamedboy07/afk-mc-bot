@@ -18,14 +18,28 @@ process.on("uncaughtExceptionMonitor", (err, origin) => {
 });
 const express = require("express");
 const readline = require("readline");
-const { getServerConfigs } = require("./server-config");
+const { getServerConfigs, getPrivateBotConfig } = require("./server-config");
+const { mountPrivatePanel } = require("./private-panel");
 const { createSession } = require("./session");
 const settings = require("./settings.json");
 const backup = process.env.BACKUP_SOURCE_MODE==="direct"?require("./direct-monitor").createDirectMonitor():require("./backup").createBackupService();
 
 const sessions = getServerConfigs(settings).map(({id, config}) => createSession(config, id));
+let privateSession = null;
+try {
+  const entry = getPrivateBotConfig(settings);
+  if (entry) {
+    const match = sessions.some(s => { const d = s.status(); return d.id === entry.id || (d.host.toLowerCase() === entry.config.server.ip.toLowerCase() && d.port === entry.config.server.port && d.username.toLowerCase() === entry.config["bot-account"].username.toLowerCase()); });
+    if (match) throw new Error("Duplicate private bot configuration");
+    privateSession = createSession(entry.config, entry.id);
+  }
+} catch (_) {
+  console.warn("[Startup] Private bot configuration invalid; public bots will continue.");
+}
+const allSessions = privateSession ? [...sessions, privateSession] : sessions;
 const app = express();
 app.use(express.json());
+mountPrivatePanel(app, privateSession, process.env.PRIVATE_BOT_TOKEN);
 const {createAI,mountAI}=require("./ai");
 mountAI(app,createAI({sessions,backup}));
 const {createFullBackup,mountFullBackup}=require("./full-backup");
@@ -267,7 +281,7 @@ console.log("[Startup] Configured " + sessions.length + " Minecraft sessions; HT
 const httpServer = app.listen(port, "0.0.0.0", () => {
   console.log("[Panel] Listening on port " + port);
   backup.start();
-  for (const session of sessions) {
+  for (const session of allSessions) {
     try {
       console.log("[Startup] Starting " + session.status().id);
       session.start();
@@ -286,11 +300,11 @@ httpServer.on("error", err => {
 const rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: false });
 rl.on("line", line => {
   const trimmed = line.trim();
-  if (trimmed === "servers") return console.table(sessions.map(s => s.status()));
+  if (trimmed === "servers") return console.table(allSessions.map(s => s.status()));
   if (trimmed === "backup now") return Promise.resolve(backup.forceUpload()).then(result=>console.log("[Backup] "+result.message)).catch(()=>console.log("[Backup] Manual check failed."));
   const match = /^@([^ ]+)\s+(.+)$/.exec(trimmed);
   if (match) {
-    const session = sessions.find(s => s.status().id === match[1]);
+    const session = allSessions.find(s => s.status().id === match[1]);
     if (!session) return console.log("Unknown server: " + match[1]);
     session.handleLine(match[2]);
   } else if (sessions.length === 1) sessions[0].handleLine(trimmed);
@@ -301,7 +315,7 @@ function shutdown(code = 0) {
   if (shuttingDown) return;
   shuttingDown = true;
   backup.stop();
-  for (const session of sessions) session.stop();
+  for (const session of allSessions) session.stop();
   rl.close();
   httpServer.close(() => process.exit(code));
   setTimeout(() => process.exit(code), 5000).unref();

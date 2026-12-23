@@ -8,6 +8,8 @@ function createManualWorldUpload(env=process.env,deps={}){
   const configured=token.length>=32&&/^[\w-]{1,50}$/.test(job)&&["GOOGLE_CLIENT_ID","GOOGLE_CLIENT_SECRET","GOOGLE_REFRESH_TOKEN"].every(k=>env[k]);
   const remote=configured?(deps.drive||drive)({job,privateFull:true,manualWorld:true,clientId:env.GOOGLE_CLIENT_ID,clientSecret:env.GOOGLE_CLIENT_SECRET,refreshToken:env.GOOGLE_REFRESH_TOKEN}):null;
   let active=null;
+  const publish=env.MANUAL_WORLD_PUBLIC!=="false";
+  async function publishExisting(){if(remote&&publish)await remote.publishManualWorldFiles();}
   const hash=v=>crypto.createHash("sha256").update(v).digest();
   const authorized=v=>configured&&typeof v==="string"&&v.startsWith("Bearer ")&&crypto.timingSafeEqual(hash(v.slice(7)),hash(token));
   const status=()=>({configured:!!configured,chunkSize:CHUNK,upload:active?{id:active.id,name:active.name,size:active.size,received:active.received,uploaded:active.uploaded,state:active.state,stage:active.stage,ready:active.state==="running"&&!active.queue&&active.received<active.size&&!active.parsing,folderUrl:active.folderUrl||null}:null});
@@ -51,7 +53,9 @@ function createManualWorldUpload(env=process.env,deps={}){
         s.stage="Receiving ZIP and uploading to Drive";
         const result=await remote.upload(stream(s),folder,{update(p){if(p.uploadedBytes!==undefined)s.uploaded=p.uploadedBytes;if(p.stage)s.stage=p.stage;}},new Date().toISOString(),{name,size,key:s.id,modifiedAt:new Date().toISOString()});
         if(!result?.id||Number(result.size)!==size)throw Error("Missing verified upload metadata");
-        s.state="complete";s.stage="Google Drive checksum verified";s.folderUrl="https://drive.google.com/drive/folders/"+folder;
+        s.stage="Google Drive checksum verified";
+        if(publish){try{s.stage="Publishing verified PC ZIP";await remote.publishManualWorldFiles(result.id);s.stage="Google Drive checksum verified; public download available";}catch(e){s.stage="Backup verified; public sharing failed. Check Drive permissions.";console.warn("[ManualWorldUpload] Public sharing failed:",e.message);}}
+        s.state="complete";s.folderUrl="https://drive.google.com/drive/folders/"+folder;
       }catch(e){s.state="failed";s.stage=s.cancelled?"Upload cancelled":"Upload failed; check ZIP and Drive configuration. See bot logs.";console.warn("[ManualWorldUpload]",e.message);}
       finally{s.queue=null;wake(s);}
     })();
@@ -68,10 +72,10 @@ function createManualWorldUpload(env=process.env,deps={}){
     s.queue=data;s.received+=data.length;wake(s);return status();
   }
   function cancel(id){const s=active;if(s?.id===id&&s.state==="running"&&s.received<s.size){s.cancelled=true;wake(s);}return status();}
-  return {configured,authorized,status,start,reserve,accept,cancel};
+  return {configured,authorized,status,start,reserve,accept,cancel,publishExisting};
 }
 const page=String.raw`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Manual world backup</title><style>
-*{box-sizing:border-box}body{background:#0d1117;color:#e6edf3;font:15px system-ui;margin:0;padding:28px 18px}main{max-width:760px;margin:auto}section{background:#161b22;border:1px solid #30363d;border-radius:12px;padding:20px;margin:20px 0}p,label{color:#8b949e;line-height:1.6}a{color:#79c0ff}input,button{font:inherit;padding:10px;border:1px solid #30363d;border-radius:8px;background:#21262d;color:#e6edf3}input{width:100%;margin:8px 0}button{cursor:pointer;background:#1f6feb}button:disabled{opacity:.45}progress{width:100%;accent-color:#58a6ff}#notice{overflow-wrap:anywhere}</style><main><a href="/all">← Dashboard</a><h1>Upload world backup from PC</h1><p>Upload an existing ZIP directly to your private Google Drive backup folder. Manual uploads are not automatically deleted.</p><section><label for="token">Private backup access token</label><input type="password" id="token" autocomplete="off"><button id="unlock">Unlock</button></section><section id="panel" hidden><label for="file">Minecraft world ZIP</label><input type="file" id="file" accept=".zip,application/zip"><button id="upload">Upload ZIP from PC</button> <button id="cancel" disabled>Cancel</button><p id="stage"></p><label>Received from PC</label><progress id="received" max="100" value="0"></progress><label>Uploaded to Google Drive</label><progress id="sent" max="100" value="0"></progress><p id="counts"></p><a id="folder" target="_blank" rel="noopener noreferrer" hidden>Open private Drive folder</a></section><p id="notice" role="status"></p></main><script>
+*{box-sizing:border-box}body{background:#0d1117;color:#e6edf3;font:15px system-ui;margin:0;padding:28px 18px}main{max-width:760px;margin:auto}section{background:#161b22;border:1px solid #30363d;border-radius:12px;padding:20px;margin:20px 0}p,label{color:#8b949e;line-height:1.6}a{color:#79c0ff}input,button{font:inherit;padding:10px;border:1px solid #30363d;border-radius:8px;background:#21262d;color:#e6edf3}input{width:100%;margin:8px 0}button{cursor:pointer;background:#1f6feb}button:disabled{opacity:.45}progress{width:100%;accent-color:#58a6ff}#notice{overflow-wrap:anywhere}</style><main><a href="/all">← Dashboard</a><h1>Upload world backup from PC</h1><p>Upload an existing world ZIP to Google Drive. Verified PC ZIPs are shared with anyone with the link unless public sharing is disabled by the operator. Do not upload private data or full server archives. Manual uploads are not automatically deleted.</p><section><label for="token">Private backup access token</label><input type="password" id="token" autocomplete="off"><button id="unlock">Unlock</button></section><section id="panel" hidden><label for="file">Minecraft world ZIP</label><input type="file" id="file" accept=".zip,application/zip"><button id="upload">Upload ZIP from PC</button> <button id="cancel" disabled>Cancel</button><p id="stage"></p><label>Received from PC</label><progress id="received" max="100" value="0"></progress><label>Uploaded to Google Drive</label><progress id="sent" max="100" value="0"></progress><p id="counts"></p><a id="folder" target="_blank" rel="noopener noreferrer" hidden>Open private Drive folder</a></section><p id="notice" role="status"></p></main><script>
 const el=id=>document.getElementById(id),base="/api/manual-world-upload";let token="",id=null,busy=false,stop=false;
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 async function api(path="",method="GET",body,headers={}){
@@ -86,7 +90,7 @@ el("upload").onclick=async()=>{
     let s=await api("/start","POST",JSON.stringify({name:f.name,size:f.size}),{"Content-Type":"application/json"});id=s.upload.id;el("cancel").disabled=false;el("notice").textContent="Keep this tab open during upload.";
     while(true){
       const u=s.upload;if(!u||u.id!==id)throw Error("Upload session lost");display(s);
-      if(u.state==="complete"){el("notice").textContent="Backup saved and checksum verified.";break;}
+      if(u.state==="complete"){el("notice").textContent=u.stage;break;}
       if(u.state==="failed")throw Error(u.stage);
       if(stop)throw Error("Upload cancelled or cancellation requested.");
       if(u.ready){

@@ -48,12 +48,14 @@ const {createFullBackup,mountFullBackup}=require("./full-backup");
 const fullBackup=createFullBackup();
 mountFullBackup(app,fullBackup);
 const {createManualWorldUpload,mountManualWorldUpload}=require('./manual-world-upload');
-mountManualWorldUpload(app,createManualWorldUpload());
+const manualWorldUpload=createManualWorldUpload();
+mountManualWorldUpload(app,manualWorldUpload);
+manualWorldUpload.publishExisting().catch(e=>console.warn('[ManualWorldUpload] Existing PC ZIP publication failed:',e.message));
 if(fullBackup.configurationError)console.warn("[FullBackup] "+fullBackup.configurationError);
 // Public informational pages for OAuth branding; no bot controls or credentials.
 const informationPages = {
   "/about": ["Konoha SMP Backup", '<p>Konoha SMP Backup (UNNAMED AFK MC Bot) is a privately operated Minecraft Java server utility. Its optional backup feature copies selected server world files over SFTP, compresses them, and saves verified archives in the operator\'s Google Drive. The operator can configure automatic rotation of old backups.</p><p>Source code: <a href="https://github.com/unnamedboy07/afk-mc-bot">UNNAMED AFK MC Bot</a>.</p>'],
-  "/privacy": ["Privacy policy", '<p>Effective December 9, 2026.</p><h2>Data accessed and purpose</h2><p>The optional Google Drive integration uses OAuth with the drive.file scope to create and locate its backup folder, upload Minecraft world archives, check archive metadata and checksums, and delete older archives managed by the application. World archives may contain player identifiers, inventory and gameplay data stored by Minecraft. An optional operator-only full server backup includes readable server files, plugin databases, credentials and configuration in a separate private Drive folder. The operator creates the archive manually in the Minecraft server root. The application uploads that existing archive directly from the Minecraft host, without compression or deletion. The operator can also upload a local world ZIP from a computer to an owner-only Google Drive folder, with chunked transfer and checksum verification. Private archives are retained until manually deleted.</p><h2>Storage and sharing</h2><p>Google OAuth credentials and SFTP credentials are configured as private deployment environment variables. The application temporarily processes archives on its hosting service and uploads them to the authorized Google account. It does not intentionally sell Google user data, use it for advertising, or transfer it to third parties other than the services required to perform the requested backup. The hosting provider and Google process data to provide their respective services.</p><h2>Retention and deletion</h2><p>Automatic world uploads use completed ZIP snapshots; manual full backups upload an operator-created archive from the Minecraft host. Verified automatic world archives are retained according to the configured rotation count (six by default); private manual full server archives are not automatically deleted. Failed or unverified archives may require manual cleanup. The operator may disable backups, remove credentials, revoke authorization in Google Account settings, and delete backup files from Google Drive.</p><h2>Google API data</h2><p>Use and transfer of information received from Google APIs adheres to the <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>, including its Limited Use requirements.</p><h2>Contact</h2><p>Contact the maintainer through the <a href="https://github.com/unnamedboy07/afk-mc-bot">project repository</a>. Do not publish credentials or private world data in public issues.</p>'],
+  "/privacy": ["Privacy policy", '<p>Effective December 9, 2026.</p><h2>Data accessed and purpose</h2><p>The optional Google Drive integration uses OAuth with the drive.file scope to create and locate its backup folder, upload Minecraft world archives, check archive metadata and checksums, and delete older archives managed by the application. World archives may contain player identifiers, inventory and gameplay data stored by Minecraft. An optional operator-only full server backup includes readable server files, plugin databases, credentials and configuration in a separate private Drive folder. The operator creates the archive manually in the Minecraft server root. The application uploads that existing archive directly from the Minecraft host, without compression or deletion. The operator can also upload a local world ZIP from a computer to a dedicated Google Drive folder, with chunked transfer and checksum verification. Only verified PC-uploaded world ZIPs are made available to anyone with their download links unless public PC sharing is disabled. The folder itself and plugin backups are not made public by this feature. Private archives are retained until manually deleted.</p><h2>Storage and sharing</h2><p>Google OAuth credentials and SFTP credentials are configured as private deployment environment variables. The application temporarily processes archives on its hosting service and uploads them to the authorized Google account. It does not intentionally sell Google user data, use it for advertising, or transfer it to third parties other than the services required to perform the requested backup. The hosting provider and Google process data to provide their respective services.</p><h2>Retention and deletion</h2><p>Automatic world uploads use completed ZIP snapshots; manual full backups upload an operator-created archive from the Minecraft host. Verified automatic world archives are retained according to the configured rotation count (six by default); private manual full server archives are not automatically deleted. Failed or unverified archives may require manual cleanup. The operator may disable backups, remove credentials, revoke authorization in Google Account settings, and delete backup files from Google Drive.</p><h2>Google API data</h2><p>Use and transfer of information received from Google APIs adheres to the <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>, including its Limited Use requirements.</p><h2>Contact</h2><p>Contact the maintainer through the <a href="https://github.com/unnamedboy07/afk-mc-bot">project repository</a>. Do not publish credentials or private world data in public issues.</p>'],
   "/terms": ["Terms of use", '<p>This privately operated utility is provided as-is under its MIT license. Use it only with servers and Google accounts you are authorized to access. The operator is responsible for credential security, storage limits, compliance with hosting policies and testing backup restoration. A live SFTP copy may not represent a consistent Minecraft snapshot; uninterrupted backup operation and recoverability are not guaranteed.</p><p>See the <a href="/privacy">privacy policy</a> for data handling and deletion.</p>']
 };
 for (const [url, [title, body]] of Object.entries(informationPages)) {
@@ -112,25 +114,36 @@ function publicArchives(files) {
 function createDownloadCatalog(env,makeDrive=require("./backup").drive,now=Date.now) {
   const link=parseDownloadLink(env.BACKUP_DOWNLOAD_URL);
   const job=env.BACKUP_JOB_ID||"konoha-world";
-  const configured=Boolean(link);
-  const ready=link?.kind==="folder"&&/^[a-zA-Z0-9_-]{1,50}$/.test(job)&&Boolean(env.GOOGLE_CLIENT_ID&&env.GOOGLE_CLIENT_SECRET&&env.GOOGLE_REFRESH_TOKEN);
-  const drive=ready?makeDrive({job,clientId:env.GOOGLE_CLIENT_ID,clientSecret:env.GOOGLE_CLIENT_SECRET,refreshToken:env.GOOGLE_REFRESH_TOKEN}):null;
+  const oauth=Boolean(env.GOOGLE_CLIENT_ID&&env.GOOGLE_CLIENT_SECRET&&env.GOOGLE_REFRESH_TOKEN);
+  const config={clientId:env.GOOGLE_CLIENT_ID,clientSecret:env.GOOGLE_CLIENT_SECRET,refreshToken:env.GOOGLE_REFRESH_TOKEN};
+  const ready=link?.kind==="folder"&&/^[a-zA-Z0-9_-]{1,50}$/.test(job)&&oauth;
+  const drive=ready?makeDrive({job,...config}):null;
+  const manualReady=env.MANUAL_WORLD_PUBLIC!=="false"&&(env.FULL_BACKUP_TOKEN||"").length>=32&&/^[a-zA-Z0-9_-]{1,43}$/.test(job)&&oauth;
+  const manual=manualReady?makeDrive({job:"manual-"+job,...config,manualWorld:true}):null;
+  const configured=Boolean(link||manual);
   let cached=null,expires=0,inflight=null;
-  async function list() {
-    if(!link)return {configured,mode:"none",files:[],privateCount:0};
-    if(link.kind==="file")return {configured,mode:"file",files:[{name:"World backup",size:null,createdTime:null,url:fileDownloadUrl(link.id,link.resourceKey)}],privateCount:0};
-    if(!drive)throw Error("Google Drive OAuth settings or backup job ID missing/invalid");
+  async function list(){
     if(cached&&now()<expires)return cached;
     if(inflight)return inflight;
     inflight=(async()=>{
-      const files=await drive.files(link.id,"id,name,createdTime,size,md5Checksum,appProperties,resourceKey,permissions(type,role),copyRequiresWriterPermission,downloadRestrictions(effectiveDownloadRestrictionWithContext(restrictedForReaders)),capabilities(canDownload)");
-      cached={configured,mode:"folder",...publicArchives(files)};
-      expires=now()+30000;
-      return cached;
+      let auto={files:[],privateCount:0},pc={files:[],privateCount:0},issues=[];
+      if(link?.kind==="file")auto.files=[{name:"World backup",size:null,createdTime:null,url:fileDownloadUrl(link.id,link.resourceKey)}];
+      if(link?.kind==="folder"){
+        try{if(!drive)throw Error("Drive unavailable");auto=publicArchives(await drive.files(link.id,"id,name,createdTime,size,md5Checksum,appProperties,resourceKey,permissions(type,role),copyRequiresWriterPermission,downloadRestrictions(effectiveDownloadRestrictionWithContext(restrictedForReaders)),capabilities(canDownload)"));}
+        catch(e){issues.push(e);}
+      }
+      if(manual){
+        try{pc=publicArchives(await manual.manualWorldFiles());pc.files=pc.files.map(f=>({...f,name:f.sourceArchiveName||f.name}));}
+        catch(e){issues.push(e);}
+      }
+      if(issues.length&&(!auto.files.length&&!pc.files.length))throw issues[0];
+      const files=[...auto.files,...pc.files].sort((a,b)=>(Date.parse(b.createdTime)||0)-(Date.parse(a.createdTime)||0));
+      cached={configured,mode:manual?"folder":link?.kind||"none",files,privateCount:auto.privateCount+pc.privateCount};
+      expires=now()+30000;return cached;
     })();
     try{return await inflight;}finally{inflight=null;}
   }
-  return {configured,mode:link?.kind||"none",list};
+  return {configured,mode:manual?"folder":link?.kind||"none",list};
 }
 const downloads=createDownloadCatalog(process.env);
 if(process.env.BACKUP_DOWNLOAD_URL&&!downloads.configured)console.warn("[Download] BACKUP_DOWNLOAD_URL must be an HTTPS Google Drive folder or file share link");

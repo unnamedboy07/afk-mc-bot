@@ -139,16 +139,41 @@ function drive(cfg) {
     }while(pageToken);
     if(owners!==1)throw Error("Unable to verify owner-only Drive permissions");
   }
-  async function privateFolder() {
+  async function findPrivateFolder() {
     const matches=await list("trashed = false and mimeType = 'application/vnd.google-apps.folder' and "+tag+" and appProperties has { key='fullServerPrivate' and value='v1' }");
     if(matches.length>1)throw Error("Multiple private full-backup folders found");
-    const id=matches.length?matches[0].id:(await json(API+"?fields=id",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({name:(cfg.manualWorld?"UNNAMED Private Manual World Backups - ":"UNNAMED Private Full Server Backups - ")+cfg.job,mimeType:"application/vnd.google-apps.folder",parents:["root"],appProperties:{unnamedBackupJob:cfg.job,fullServerPrivate:"v1"}})})).id;
+    return matches[0]?.id||null;
+  }
+  async function privateFolder() {
+    const existing=await findPrivateFolder();
+    const id=existing||(await json(API+"?fields=id",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({name:(cfg.manualWorld?"UNNAMED Private Manual World Backups - ":"UNNAMED Private Full Server Backups - ")+cfg.job,mimeType:"application/vnd.google-apps.folder",parents:["root"],appProperties:{unnamedBackupJob:cfg.job,fullServerPrivate:"v1"}})})).id;
     await assertPrivate(id);
     return id;
   }
   async function files(id, fields) {
     if(!/^[\w-]+$/.test(id)) throw Error("Invalid Drive folder ID");
     return list("'"+id+"' in parents and trashed = false and ((mimeType = '"+MIME+"' and appProperties has { key='backupFormat' and value='tar-gzip-v1' }) or (mimeType = '"+ZIP_MIME+"' and appProperties has { key='backupFormat' and value='zip-v1' })) and "+tag+" and appProperties has { key='backupVerified' and value='yes' }",fields);
+  }
+  // Only the dedicated PC ZIP job may be published. No folder or plugin backup permissions change.
+  const manualFields="id,name,createdTime,size,md5Checksum,appProperties,resourceKey,permissions(type,role),copyRequiresWriterPermission,downloadRestrictions(effectiveDownloadRestrictionWithContext(restrictedForReaders)),capabilities(canDownload),ownedByMe,driveId";
+  async function manualWorldFiles(){
+    if(cfg.manualWorld!==true||!/^manual-[A-Za-z0-9_-]+$/.test(cfg.job))throw Error("Not a manual PC backup job");
+    const id=await findPrivateFolder();
+    if(!id)return [];
+    return (await files(id,manualFields)).filter(f=>f.ownedByMe===true&&!f.driveId&&f.appProperties?.backupFormat==="zip-v1"&&f.appProperties?.backupVerified==="yes"&&f.appProperties?.unnamedBackupJob===cfg.job&&/^[\w-]+$/.test(f.id||"")&&/\.zip$/i.test(f.name||"")&&Number(f.size)>0&&/^[a-f0-9]{32}$/i.test(f.md5Checksum||""));
+  }
+  async function publishManualWorldFiles(onlyId=null){
+    const verified=await manualWorldFiles();
+    if(onlyId&&!verified.some(f=>f.id===onlyId))throw Error("Verified PC backup not found");
+    for(const f of verified){
+      if(onlyId&&f.id!==onlyId)continue;
+      // Respect a manual sharing revocation after the initial publication.
+      if(f.appProperties?.manualWorldPublished==="yes")continue;
+      if(!f.permissions?.some(p=>p.type==="anyone"&&["reader","commenter","writer"].includes(p.role))){
+        await json(API+"/"+encodeURIComponent(f.id)+"/permissions?fields=id",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({type:"anyone",role:"reader",allowFileDiscovery:false})});
+      }
+      await json(API+"/"+encodeURIComponent(f.id)+"?fields=id",{method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify({appProperties:{manualWorldPublished:"yes"}})});
+    }
   }
   async function upload(stream,folderId,progress,backupStartedAt=new Date().toISOString(),source=null) {
     if(cfg.privateFull)await assertPrivate(folderId);
@@ -271,7 +296,7 @@ function drive(cfg) {
     await assertPrivate(id);
     return json(API+"/"+encodeURIComponent(id)+"?fields=id,appProperties",{method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify({appProperties:{request:stamp}})});
   }
-  return {folder,files,upload,prune,directStatus,requestDirectUpload,privateFolder,assertPrivate,fullDirectStatus,requestFullDirect};
+  return {folder,files,upload,prune,directStatus,requestDirectUpload,privateFolder,assertPrivate,fullDirectStatus,requestFullDirect,manualWorldFiles,publishManualWorldFiles};
 }
 // Minimal POSIX ustar/PAX archive encoding: no temporary files or extra dependencies.
 function tarHeader(name,size,mtime,type) {

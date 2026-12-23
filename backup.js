@@ -142,7 +142,7 @@ function drive(cfg) {
   async function privateFolder() {
     const matches=await list("trashed = false and mimeType = 'application/vnd.google-apps.folder' and "+tag+" and appProperties has { key='fullServerPrivate' and value='v1' }");
     if(matches.length>1)throw Error("Multiple private full-backup folders found");
-    const id=matches.length?matches[0].id:(await json(API+"?fields=id",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({name:"UNNAMED Private Full Server Backups - "+cfg.job,mimeType:"application/vnd.google-apps.folder",parents:["root"],appProperties:{unnamedBackupJob:cfg.job,fullServerPrivate:"v1"}})})).id;
+    const id=matches.length?matches[0].id:(await json(API+"?fields=id",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({name:(cfg.manualWorld?"UNNAMED Private Manual World Backups - ":"UNNAMED Private Full Server Backups - ")+cfg.job,mimeType:"application/vnd.google-apps.folder",parents:["root"],appProperties:{unnamedBackupJob:cfg.job,fullServerPrivate:"v1"}})})).id;
     await assertPrivate(id);
     return id;
   }
